@@ -1,9 +1,19 @@
 ---
 name: op-platform-reference
-description: OpenProblems v2 reference for task ports - template skeleton, API files, component requirements, controls/metrics rules, testing gotchas (viash, Nextflow, images), containers and version pinning, R/Python zarr interop, LaminDB, machine setup checklist. Build against code, not docs.
+description: OpenProblems v2 reference for task ports - template skeleton, API files, component requirements, controls/metrics rules, testing, local Docker or cluster Apptainer execution with optional Podman builds, version pinning, R/Python zarr interop, LaminDB, machine setup checklist. Build against code, not docs.
 ---
 
 # OpenProblems v2 reference (checked late 2026; verify against current code)
+
+## Execution environment
+Choose from the user's instructions and site profile. Read the matching guide before checks,
+builds or tests, and record the choice in `notes/DECISIONS.md`.
+
+- **Local Docker:** [local-docker.md](references/local-docker.md).
+- **Cluster** — [Build with Apptainer by default and run through Slurm](references/cluster-podman.md).
+
+Check the actual runtime: a command named `docker` may be a Podman shim. Reuse an existing
+site-supported setup; ask only for missing settings needed to proceed.
 
 ## Scripts (rules below are the fallback and explain the output)
 - `scripts/lint_task.py <task_repo>`: Methods/Controls/Metrics/Testing rules that `viash test` and
@@ -12,11 +22,6 @@ description: OpenProblems v2 reference for task ports - template skeleton, API f
   `.`; summary 15–180; runner labels time+mem+cpu; `gpu` label ⇒ `--gpus all` on the executable
   runner; multi-line R setup scripts; `type: file` arguments with in-image defaults; `FILL IN`,
   `.h5ad`, `1.0.0` image tags. Run after every component added. FAIL = breaks or silently skips.
-- `scripts/build_components.sh <task_repo>`: `viash ns build --parallel --setup cachedbuild`,
-  exit 1 if the log has a docker ERROR (viash itself exits 0).
-- `scripts/check_machine.sh [task_repo] [--gpu]`: the machine checklist at the end.
-- `templates/labels_local_gpu.config`: gives `gpu`-labelled processes `--gpus all` in local runs
-  (`labels_ci.config` has no `gpu` label); pass with `-c` in `run_test_local.sh`.
 
 ## Build against code, not docs
 The docs (openproblems.bio/documentation) lag the code (they still describe h5ad/S3).
@@ -88,22 +93,18 @@ containing time + mem + cpu.
   reports it as WARN "not applicable". The workflow keeps running (no exit-code tricks).
 
 ## Testing
-- `viash test <config>`; `viash ns test --parallel`. `run_and_check_output.py` takes inputs from
-  each argument's `example` path under `resources_test/<task>/<dataset>/`.
-- `scripts/run_benchmark/run_test_local.sh` runs the workflow on test resources. Build all images
-  first (`viash ns build --parallel --setup cachedbuild`): images built by `viash test` aren't
-  tagged `:dev`, so Nextflow tries to pull and is denied (exit 125).
-- `viash run <config> -- ---setup cachedbuild` only builds. **viash exits 0 when a docker build
-  fails**: grep the log for `ERROR`.
+Use the selected execution guide for commands. In both environments:
+
+- Run component tests and a small workflow with controls before scaling; report unrun checks.
+- `run_and_check_output.py` takes inputs from each argument's `example` path under
+  `resources_test/<task>/<dataset>/`.
 - Nextflow ≥ 25: its strict parser rejects viash configs; the template's `run_test_local.sh`
   exports `NXF_SYNTAX_PARSER=v1` (26.10.7 works with it). Alternative: pin `NXF_VER=24.04.3`.
 - Don't edit a script that a running workflow uses.
-- `viash run <config>` uses the existing `:dev` image; after changing `setup`, rebuild with
-  `viash run <config> -- ---setup cachedbuild` (else the old image runs silently).
-- For a local run with more resources, a separate `-c` config with the local labels and
-  `errorStrategy` is fine; keep it out of components.
 
-## Containers and versions
+## Container definitions and versions (both environments)
+- When methods have identical dependencies, prefer one shared container image if Viash
+  and Nextflow can use it for all of them. Avoid redundant builds.
 - Order: OP base images + viash `setup` (`openproblems/base_python:1`: Debian trixie, Python 3.12;
   `openproblems/base_r:1`: rocker/r2u + python anndata/scanpy/rpy2 + reticulate etc.) → public
   images (BioContainers, Docker Hub, tool repo) → own Dockerfile. Convert Apptainer `.def` to Docker.
@@ -123,7 +124,7 @@ containing time + mem + cpu.
   - Packages removed from CRAN can block an exact pin: closest installable version, logged.
 - GPU: check inside the container that the framework has kernels for the GPU
   (`torch.cuda.get_arch_list()`); too-old torch can return wrong values silently on new GPUs.
-  GPU components: `label: [.., gpu]` + executable runner `docker_run_args: ["--gpus all"]`.
+  Label GPU components with `gpu`; configure passthrough using the selected execution guide.
 - viash `setup` gotchas: an R `script:` must be a **list of one-line strings** (a multi-line
   block breaks the Dockerfile); an argument whose default is a path inside the image must be
   `type: string` (viash checks `type: file` paths on the host); downloads at build time go in a
@@ -155,9 +156,3 @@ containing time + mem + cpu.
 - `scripts/sync_resources.sh` needs a recent `common/` for `lamin://`.
 - A trial round trip on a local instance (`lamin init --storage <dir>`) proves the mechanics before
   the real upload.
-
-## Machine setup checklist (`scripts/check_machine.sh`; run it, report only failures)
-docker running; viash version = `_viash.yaml`; Java ≥ 11; `NXF_VER` pinned; git; uv; architecture
-(arm64 → `DOCKER_DEFAULT_PLATFORM=linux/amd64` in the shell only); CPUs/RAM Docker sees; GPU from
-inside a container (`docker run --gpus all … nvidia-smi`); original code cloned at the pinned
-commit; Claude memory linked to `notes/memory`.
