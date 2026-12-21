@@ -28,6 +28,17 @@ general know-how is in the project skills; load them before acting:
    questions, compute and token usage) and a memory entry pointing to it. **Then stop.** Getting
    the full datasets and the full local run are decided with the user later.
 
+## Prompt logging
+
+If no prompt-logging preference is recorded in `notes/DECISIONS.md`,
+ask whether to enable it and record the answer.
+
+When enabled, append new user prompts verbatim with timestamps
+to `notes/PROMPT_HISTORY.md`. Exclude assistant replies and tool output.
+
+The user can enable or disable logging at any time.
+Preserve existing entries when logging is disabled.
+
 ## Working mode
 
 - **Decision mode** (`notes/MODE`, default interactive): if the user says "automatic mode", run
@@ -37,8 +48,12 @@ general know-how is in the project skills; load them before acting:
   (`decisions.py checkin`). The never-automatic list in `op-port-workflow` still blocks.
 - New benchmark folder: `.claude/skills/op-port-workflow/scripts/new_port.sh <dir> [--mode automatic]`.
 - Guards: `.claude/settings.json` asks before pushes/PRs/uploads and runs
-  `.claude/hooks/blind_guard.py`, which denies reads of the result paths in
-  `.claude/blind_paths.txt`. Add the original repo's result folders there in phase 0.
+  `.claude/hooks/blind_guard.py`, which denies reads of the paths listed in
+  `.claude/blind_paths.txt`.
+  Before any repository exploration, add `eval_suite/` to
+  `.claude/blind_paths.txt`. Do not inspect the evaluation suite or its
+  contents at any stage of porting.
+  Add the original repo's result folders there in phase 0.
 
 - After phase 0 the user may start a self-paced loop (`/loop` without an interval). Each
   iteration: read `notes/STATUS.md`, do the next step, update `STATUS.md`, schedule the next

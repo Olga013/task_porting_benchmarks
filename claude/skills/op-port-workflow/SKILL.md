@@ -14,9 +14,9 @@ script, the script is named; the text stays as the fallback and explains how to 
 | `.claude/skills/op-port-workflow/scripts/new_port.sh <dir> [--mode automatic] [--task task_x]` | notes skeleton, `notes/MODE`, memory link, `.claude/blind_paths.txt`; with `--task`: template copy, `git init`, `common/` submodule, `DEVIATIONS.md` skeleton | "created …"/"linked …"; WARN if a memory folder already has files |
 | `.claude/skills/op-port-workflow/scripts/decisions.py mode\|add\|checkin\|resolve` | decision log, mode switch, check-in list | `checkin` prints the markdown to paste into the check-in |
 | `.claude/skills/op-port-workflow/scripts/usage_from_transcript.py` | token totals per session | one line per session for `usage_log.md` |
-| `.claude/skills/op-platform-reference/scripts/check_machine.sh [repo] [--gpu]` | machine checklist | report only FAIL lines |
+| `.claude/skills/op-platform-reference/scripts/check_machine.sh [repo] [--gpu]` | local Docker machine checklist | report only FAIL lines |
 | `.claude/skills/op-platform-reference/scripts/lint_task.py <repo>` | config rules (workflow lists, variants, labels, normalization filter, …) | FAIL = will break or silently skip; WARN = check by hand |
-| `.claude/skills/op-platform-reference/scripts/build_components.sh <repo>` | builds all images, fails on docker errors viash hides | exit code; log path printed |
+| `.claude/skills/op-platform-reference/scripts/build_components.sh <repo>` | local Docker image builds | exit code; log path printed |
 | `.claude/skills/data-and-ground-truth-checks/scripts/check_controls.py <repo> <results_dir>` | control separation per dataset × metric | FAIL = metric/control broken; WARN = small gap or metric not applicable |
 | `.claude/hooks/blind_guard.py` (PreToolUse hook, `.claude/settings.json`) | denies reads of result paths in `.claude/blind_paths.txt` | a denied call says why; narrow the path, never work around it |
 If a script is missing or fails for reasons unrelated to the port, follow the rule text by hand.
@@ -40,6 +40,8 @@ with "automatic mode" (or `new_port.sh --mode automatic`). Default: interactive.
   outward-facing actions (push, PR, issue, org repo, registry/LaminDB upload); logins, accounts,
   licence or terms acceptance, contacting authors; reading results; deleting anything outside
   the project; compute beyond the test data (full datasets, multi-day training).
+  Ask for the [cluster build location](../op-platform-reference/references/cluster-podman.md) if unspecified.
+  Ask before changing an unsupported builder or location.
 - **Check-in** (when the user returns, the loop ends, a phase ends, or at phase 4): run
   `decisions.py checkin` and put its output in the reply / REPORT.md under "Possible decisions to
   make", above anything else; then the blockers. After the user answers: `decisions.py resolve D<n>`
@@ -62,6 +64,7 @@ notes/
 *Why:* a loop resumes from files, not from conversation context. One place per kind of fact.
 
 ## Phase 0 — intake
+- Load `op-platform-reference`; choose local Docker or cluster execution before checks and builds.
 - Load `paper-intake`; interactive: ask all questions in **one** round; automatic: answer them
   with the automatic defaults there. Record everything in `DECISIONS.md` (`decisions.py add`).
 - Fill `.claude/blind_paths.txt` with the original repo's result/figure/source-data folders right
@@ -90,15 +93,17 @@ notes/
 
 ## Phase 2 — vertical slice
 Template repo → `src/api` files → processor → controls (1 negative, 1 positive) → **one method,
-one metric** → `viash test` each → `lint_task.py` → `build_components.sh` → local Nextflow run
-(`run_test_local.sh`) → `check_controls.py` on its results. Only then scale.
+one metric** → component tests → `lint_task.py` → prepare workflow images → small Nextflow run
+→ `check_controls.py` on its results. Follow the execution route selected in phase 0.
+Local Docker uses `viash test`, `build_components.sh` and `run_test_local.sh`;
+cluster execution follows the [cluster guide](../op-platform-reference/references/cluster-podman.md). Only then scale.
 *Why:* integration bugs (formats, normalization filters, JSON NaN, image tags) show up once per
 pipeline, not once per method; finding them on one method is cheapest.
 
 ## Phase 3 — scale up
-- Add methods one by one, simplest container first; each: config, script, `viash test`, add to
-  `run_benchmark/main.nf` methods list **and** `dependencies:`.
-- Then metrics, then rerun the local workflow. Run every metric on every control first
+- Add methods one by one, simplest container first; each: config, script, component tests using
+  the phase-2 execution route, add to `run_benchmark/main.nf` methods list **and** `dependencies:`.
+- Then metrics, then rerun the workflow using the selected route. Run every metric on every control first
   (`check_controls.py`). Cross-check each ported metric against the original code on the same
   inputs (run the original's snippet, compare to ~1e-12); *why:* it exposes original quirks
   (e.g. an AUPRC sorted by precision) that a positive control alone would blame on the port.
