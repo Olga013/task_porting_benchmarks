@@ -4,6 +4,9 @@ Code: https://github.com/theislab/ReconEval
 
 Paper: https://www.biorxiv.org/content/10.64898/2026.06.15.731445v1
 
+For PBMC-10M, start with [foundation-model reconstruction](#22-pbmc).
+Preserve completed LuCA runs.
+
 ## 1. End-to-end
 
 Confirm methods, splits and small-test settings during intake.
@@ -31,27 +34,73 @@ Add **biological metrics** only after all runs and validation checks pass.
 #### Data and splits
 
 - Use CELLxGENE Census `2025-01-30` (`core_250130.h5ad`).
-- Use the exact assignments in `supplementary/splits/luca/`. Hold out cell
-  types for `split01`, datasets for `split02` and combinations for `split03`.
-- Follow the [LuCA-specific corrections in FIX.md](FIX.md#luca-specific-corrections)
-  for training row order and shuffling.
+- Follow the [LuCA split and row-order instructions](FIX.md#splits-and-row-order).
 
 #### Training
 
 - Use the supplementary repo at commit `7e8ac29`.
 - Select hyperparameters by model, split and latent size from
-  `supplementary/optimal_settings.md`. Apply the [training fixes](FIX.md),
+  `supplementary/luca/optimal_settings.md`. Apply the [training fixes](FIX.md#end-to-end),
   including the LuCA-specific minibatch order, mlAE library head and minimum epochs.
 
 ### 1.2 PBMC
 
-Deferred. Wait for user approval and PBMC-specific instructions.
+End-to-end training remains deferred. Both PBMC settings use the same
+[2024 data](FIX.md#release-and-annotations) and [predefined splits](FIX.md#pbmc-split-checks).
 
 ### 1.3 Tahoe
 
 Deferred. Wait for user approval and Tahoe-specific instructions.
 
+## 2. Foundation-model reconstruction
+
+Confirm encoders, splits and small-test settings during intake.
+
+The run plan and settings in section 2.2 apply only to **PBMC-10M**.
+Use **MLP decoders only** for now.
+
+### 2.1 LuCA
+
+Deferred.
+
+### 2.2 PBMC
+
+Run each stage on **all three splits** using **distributional metrics**.
+
+Prepare the splits in parallel. Before benchmarking each split, fit and verify
+its **50-component reference PCA** on all cells (train, validation and test).
+Reuse it across encoders and MLP architectures for MMD and energy distance only.
+
+| Stage | Data and training settings | Encoder and MLP (hidden layers × units per layer) |
+|---|---|---|
+| 1. Smoke test | Small subset, controls and agreed test overrides | scConcept (`d=512`), `2 × 4096` |
+| 2. First full run | Full dataset and benchmark settings | scConcept (`d=512`), `2 × 4096` |
+| 3. Complete the sweep | Full dataset and benchmark settings | 7 encoders, `{1, 2, 3, 4} × {1024, 2048, 4096}`. Reuse stage 2. |
+
+Per training seed, run **3 smoke tests** and **252 full-data fits**
+(7 encoders × 12 architectures × 3 splits). Stage 2 covers 3 full-data fits
+and stage 3 adds the remaining 249.
+
+Add **biological metrics** only after all runs and validation checks pass.
+
+#### Data and splits
+
+- Use the [2024 PBMC-10M release and annotations](FIX.md#release-and-annotations).
+- Verify the [predefined PBMC splits](FIX.md#pbmc-split-checks) before training.
+
+#### Training
+
+- Compute embeddings once per [frozen encoder](FIX.md#frozen-encoders) and reuse them across splits.
+- For each encoder and split, select the [MLP architecture and checkpoint](FIX.md#mlp-architecture-search) by validation MSE.
+
+### 2.3 Tahoe
+
+Deferred. Wait for user approval and Tahoe-specific instructions.
+
 ## Shared instructions
+
+Keep each dataset release pinned when updating ReconEval. Resolve paths from
+the project root.
 
 Read CLAUDE.md and the current skills under claude/skills/.
 Use op-port-workflow to coordinate the relevant skills.
@@ -74,8 +123,10 @@ execution through Slurm. Use one shared Core + OP image where compatible.
 
 **Parallel execution**
 
-- Submit each run (method × split × latent size) as a separate Slurm job.
-  Run independent jobs concurrently across available nodes, even within a split.
+- Submit independent Slurm jobs per method × split × latent size for end-to-end
+  training and per encoder × split × MLP configuration for FM decoding.
+  Share each encoder’s embedding job across its dependent runs. Count that job
+  once in estimates. Run independent jobs concurrently across available nodes.
 - Keep timing checks short and run them in parallel, one Slurm job per run.
 
 Request 100 GB of system RAM per GPU training job. If a job runs out of

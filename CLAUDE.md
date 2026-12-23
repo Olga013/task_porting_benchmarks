@@ -22,6 +22,19 @@ general know-how is in the project skills; load them before acting:
    and structure check on it before anything else uses it.
 2. **Vertical slice.** Task repo from the template → API files → processor → one negative and one
    positive control → **one method + one metric** → local workflow run on the test data.
+
+   **Reproducibility and random seeds**
+
+   - For stochastic benchmarks, expose an integer `--seed` at the workflow level. When omitted,
+     preserve the original benchmark’s default seed settings and randomization protocol.
+   - Pass the seed to every component it controls. Document which steps vary, such as training
+     or test subsampling. Keep dataset splits fixed unless the original protocol randomizes them.
+   - Record the effective seed in each score record and any derived seeds in the run metadata.
+   - On test data, run the same workflow with two distinct seeds and verify that the intended
+     components receive each seed and the outputs record it. Keep all other settings fixed.
+   - Leave evaluation seed selection, repeated benchmark runs, seed validation and score
+     aggregation to the evaluator.
+
 3. **Scale up** to all methods and all metrics of the paper (plus the controls the gap analysis
    asks for), each run on the test data, `viash test` green, local workflow run green.
 4. **Report and stop.** Write `notes/REPORT.md` (what runs, what doesn't, deviations, open
