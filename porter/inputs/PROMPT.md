@@ -40,7 +40,7 @@ Add **biological metrics** only after all runs and validation checks pass.
 
 - Use the supplementary repo at commit `7e8ac29`.
 - Select hyperparameters by model, split and latent size from
-  `supplementary/luca/optimal_settings.md`. Apply the [training fixes](FIX.md#end-to-end),
+  `inputs/luca/optimal_settings.md`. Apply the [training fixes](FIX.md#end-to-end),
   including the LuCA-specific minibatch order, mlAE library head and minimum epochs.
 
 ### 1.2 PBMC
@@ -104,7 +104,7 @@ the project root.
 
 Read CLAUDE.md and the current skills under claude/skills/.
 Use op-port-workflow to coordinate the relevant skills.
-During intake, ask the user for any additional supplementary materials.
+During intake, ask the user whether any files are missing from `inputs/`.
 Report any conflicts with upstream code before proceeding.
 Keep shared skills unchanged.
 
@@ -162,8 +162,8 @@ Build a small pipeline with one method, one metric and controls,
 then expand within scope. Run unit tests, component tests and a
 small workflow. Save comparisons with original metric implementations
 as automated tests. Add regression tests that check split membership,
-model initialization and effective hyperparameters against the
-supplementary materials. Account for the agreed small-test overrides.
+model initialization and effective hyperparameters against the files in
+`inputs/`. Account for the agreed small-test overrides.
 
 Arrange independent review, address findings and rerun affected tests.
 Report unavailable review and unrun checks explicitly.

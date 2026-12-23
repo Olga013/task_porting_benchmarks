@@ -114,7 +114,7 @@ scores and follow the [PBMC sampling and aggregation rules](#pbmc-evaluation-sam
 
 ## Datasets
 
-Use the predefined assignments in `supplementary/<dataset>/splits/`. Keep
+Use the predefined assignments in `inputs/<dataset>/splits/`. Keep
 settings and annotations alongside the `splits/` directory. Preserve split
 membership and list order across methods, training seeds and evaluation repeats.
 
@@ -123,7 +123,7 @@ membership and list order across methods, training seeds and evaluation repeats.
 #### Splits and row order
 
 For CELLxGENE Census `2025-01-30` (`core_250130.h5ad`), use the files in
-`supplementary/luca/splits/`.
+`inputs/luca/splits/`.
 
 | Assignment file | Held-out unit |
 |---|---|
@@ -156,7 +156,7 @@ respectively. Average conditions equally.
 - Preserve the 2024 condition names, including `C3a`, `IL-18` and `TGF-beta1`,
   when reproducing the upstream PBMC preprocessing and splits.
 - Use the supplied annotations in
-  `supplementary/pbmc_10m/new_cell_type_annotations.csv` separately from the H5AD.
+  `inputs/pbmc_10m/new_cell_type_annotations.csv` separately from the H5AD.
   Join its first column (read as `Unnamed: 0` by pandas) to the AnnData cell
   barcodes (`obs_names`). Verify unique barcodes and complete cell coverage.
   Do not assign annotations by row position.
@@ -180,7 +180,7 @@ Verify all 5,412 targets by gene ID and order across encoders, splits and metric
 #### PBMC split checks
 
 For both PBMC reconstruction settings, use the [2024 data and coarse annotations](#release-and-annotations)
-with the saved assignments in `supplementary/pbmc_10m/splits/`. A condition
+with the saved assignments in `inputs/pbmc_10m/splits/`. A condition
 is an observed **coarse cell type × donor × cytokine** combination. Across
 17 cell types, 12 donors and 90 cytokines plus the PBS control, there are
 **17,030 observed conditions**.
