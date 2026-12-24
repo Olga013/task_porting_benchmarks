@@ -12,6 +12,12 @@ general know-how is in the project skills; load them before acting:
 | `data-and-ground-truth-checks` | ground-truth design, test data, the pre-run dataset check |
 | `reproduction-report` | later, on request: script-rendered report comparing a full run with the paper's results |
 
+## Paths
+
+Claude starts in `$OP_AGENT_DIR`, which contains `inputs/` and `.claude/`.
+Use `$OP_RUN_DIR` for the active run (`$OP_RUN_ID`). All paths to `notes/`, `code/`,
+`external/`, `data/` and `cluster/` are relative to that directory. Work only in this run.
+
 ## Phases (stop at the end of phase 4)
 
 0. **Intake.** Read the paper (methods, datasets, ground truth, metrics; never results) and the
@@ -55,18 +61,17 @@ Preserve existing entries when logging is disabled.
 ## Working mode
 
 - **Decision mode** (`notes/MODE`, default interactive): if the user says "automatic mode", run
-  `python3 .claude/skills/op-port-workflow/scripts/decisions.py mode automatic`. Then don't ask:
+  `python3 "$OP_AGENT_DIR/.claude/skills/op-port-workflow/scripts/decisions.py" mode automatic`. Then don't ask:
   match the original benchmark even where it is not ideal, flag it (⚠ DEVIATIONS.md) and log every
   decision with `decisions.py add`; report them only at check-ins as "Possible decisions to make"
   (`decisions.py checkin`). The never-automatic list in `op-port-workflow` still blocks.
-- New benchmark folder: `.claude/skills/op-port-workflow/scripts/new_port.sh <dir> [--mode automatic]`.
+- Initialize the active run with `bash "$OP_AGENT_DIR/.claude/skills/op-port-workflow/scripts/new_port.sh"`
+  before exploring the original repository. Add `--mode automatic` if requested.
 - Guards: `.claude/settings.json` asks before pushes/PRs/uploads and runs
   `.claude/hooks/blind_guard.py`, which denies reads of the paths listed in
   `.claude/blind_paths.txt`.
-  Before any repository exploration, add `eval_suite/` to
-  `.claude/blind_paths.txt`. Do not inspect the evaluation suite or its
-  contents at any stage of porting.
-  Add the original repo's result folders there in phase 0.
+  Never inspect the evaluation suite or the extractor directory. In phase 0, add the original repository's
+  result folders to `$OP_AGENT_DIR/.claude/blind_paths.txt` as paths relative to `$OP_RUN_DIR`.
 
 - After phase 0 the user may start a self-paced loop (`/loop` without an interval). Each
   iteration: read `notes/STATUS.md`, do the next step, update `STATUS.md`, schedule the next
@@ -80,5 +85,5 @@ Preserve existing entries when logging is disabled.
 - Blind to results: never read the paper's results, figures, rankings, or result files in the
   original code repo.
 - Keep `notes/usage_log.md` up to date at each milestone.
-- Memory: project facts in `notes/memory/` (linked from Claude's memory folder). Keep general
+- Memory: keep run-specific facts in `$OP_RUN_DIR/notes/memory/`. Keep general
   porting lessons separate from facts about this benchmark (see `op-port-workflow`).

@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "blockReadsOutsideWorkingDirectories": true,
+    "blockWritesOutsideWorkingDirectories": true,
+    "deny": [
+      "Edit(//**/extractor/agent/inputs/**)",
+      "Edit(//**/extractor/agent/.claude/skills/**)",
+      "Edit(//**/extractor/agent/.claude/hooks/**)"
+    ]
+  }
+}

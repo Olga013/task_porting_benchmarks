@@ -102,7 +102,7 @@ Deferred. Wait for user approval and Tahoe-specific instructions.
 Keep each dataset release pinned when updating ReconEval. Resolve paths from
 the project root.
 
-Read CLAUDE.md and the current skills under claude/skills/.
+Read CLAUDE.md and the current skills under .claude/skills/.
 Use op-port-workflow to coordinate the relevant skills.
 During intake, ask the user whether any files are missing from `inputs/`.
 Report any conflicts with upstream code before proceeding.
