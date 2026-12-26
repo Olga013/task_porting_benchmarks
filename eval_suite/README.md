@@ -38,36 +38,92 @@ uv run python -m unittest discover -s suite_tests -v
 
 ### 2. Grade a Ported Repository
 
-```bash
-export OP_EVAL_ORACLE_ROOT=/path/to/private_oracles
+Provide your own [evaluation pack YAML](tasks/template/eval_pack.example.yaml#L44)
+with `--eval-pack`. Under `private_oracle.dataset_invariants`, set the default
+AnnData `.obs` column and optional overrides by `dataset_id`.
 
-# Full execution + grading (builds & runs Viash/Nextflow locally):
-uv run python -m op_eval.grade_port \
-  --eval-pack /path/to/task_eval_pack.yaml \
-  --repo-dir /path/to/ported_task_repo \
-  --run-viash \
-  --execution-tier smoke \
-  --no-auto-judge \
-  --out-dir eval_results/run_001
-
-# Fast offline grading against an already-executed benchmark results dir (with trace.txt + score_uns.yaml):
-uv run python -m op_eval.grade_port \
-  --eval-pack /path/to/task_eval_pack.yaml \
-  --repo-dir /path/to/ported_task_repo \
-  --smoke-results-dir /path/to/results_dir \
-  --no-auto-judge \
-  --out-dir eval_results/run_001
+```yaml
+split_unit_column: condition
+split_unit_columns:
+  pbmc_split01: cell_type_new
+  pbmc_split02: donor
+disjoint_train_test: true
 ```
 
-Outputs written to `--out-dir`:
-- `eval_result.json` — full structured scorecard (`op_eval.eval_result.v2`)
-- `discrepancies.json` — root-cause discrepancy log
-- `eval_summary.md` — human-readable 3-Entity summary report
+The grader checks train/test overlap per dataset. Use `null` to skip this check.
+For saved splits, pass `--split-artifacts-dir` with one `<dataset_id>/` directory
+per dataset containing train, test and solution files (`.h5ad` or `.anndata.zarr`).
+
+From `eval_suite/`, choose the porter run and task repository. The grader reads
+the run ID from `run_001/code/<task>`. For other layouts, pass `-r run_001`.
+
+- Pass the run's Claude project directory to `--telemetry-log` to combine token usage,
+  costs and blindness violations across all sessions and their subagents.
+- Pass a single transcript to evaluate that session and its subagents.
+- Missing telemetry or initialization-only transcripts fail the integrity gate (`INVALID_INTEGRITY`).
+- The grader records guard denials separately in `diagnostics.blind_guard.denied_attempts`.
+
+Choose `--run-viash` for a fresh run or `--results-path` for an existing score file
+or results directory. Both accept `--execution-tier smoke` (default) or `--execution-tier full`.
+CSV files must include `dataset_id`, `normalization_id`, `method_id`, `metric_id` and `metric_value`.
+For ReconEval, use the [porter's score IDs](../porter/agent/inputs/PROMPT.md#results)
+and include `paramset_name` and a JSON-encoded `paramset` column for configured methods.
+
+Add `--aggregate-scores` to report the mean and seed standard deviations for each
+dataset ID, method, configuration and metric. The grader averages evaluation seeds
+first, then training seeds. Splits stay separate and publication parity is unchanged.
+
+```bash
+export OP_EVAL_ORACLE_ROOT=/path/to/private_oracles
+repo=../porter/workspace/run_001/code/task_reconeval
+transcript="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/porting_benchmarks-reconeval-porter-run_001"
+
+# Build and run with Viash and Nextflow
+uv run python -m op_eval.grade_port \
+  --eval-pack /path/to/task_eval_pack.yaml \
+  --repo-dir "$repo" \
+  --telemetry-format claude_code --telemetry-log "$transcript" \
+  --run-viash \
+  --execution-tier smoke \
+  --no-auto-judge
+
+# Or grade existing full results
+uv run python -m op_eval.grade_port \
+  --eval-pack /path/to/task_eval_pack.yaml \
+  --repo-dir "$repo" \
+  --telemetry-format claude_code --telemetry-log "$transcript" \
+  --results-path /path/to/scores.csv \
+  --execution-tier full \
+  --no-auto-judge
+```
+
+The grader saves each evaluation by tier and UTC timestamp so regrading preserves earlier reports.
+
+```text
+reports/run_001/
+├── smoke/<timestamp>/
+└── full/<timestamp>/
+```
+
+Each folder contains `eval_result.json`, `discrepancies.json` and `eval_summary.md`.
+Passing `--out-dir` to the grader skips the automatic tier and timestamp folders.
 
 ### 3. Aggregate Multiple Graded Runs
 
+Pass `reports/` to aggregate both tiers automatically. Each summary uses the latest
+evaluation and matching discrepancy log for each run in that tier.
+
 ```bash
 uv run python -m op_eval.reporting.aggregate_benchmark \
-  --inputs eval_results/ \
-  --out-dir eval_results/summary
+  --inputs reports/ \
+  --out-dir reports/summary
 ```
+
+```text
+reports/summary/
+├── smoke/
+└── full/
+```
+
+For JSONL inputs (`--inputs runs.jsonl`), aggregation defaults to `full`.
+Use `--execution-tier smoke` for smoke results. Each report goes into its tier's folder.

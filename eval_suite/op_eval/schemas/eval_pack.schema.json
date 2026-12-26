@@ -261,6 +261,14 @@
             "full_datasets": {
               "type": "array",
               "items": { "type": "string" }
+            },
+            "full_metrics": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "full_methods": {
+              "type": "array",
+              "items": { "type": "string" }
             }
           }
         },
@@ -278,6 +286,10 @@
           "required": ["split_unit_column", "disjoint_train_test", "max_ci_ram_gb", "max_ci_cpus"],
           "properties": {
             "split_unit_column": { "type": ["string", "null"] },
+            "split_unit_columns": {
+              "type": "object",
+              "additionalProperties": { "type": ["string", "null"], "minLength": 1 }
+            },
             "disjoint_train_test": { "type": "boolean" },
             "stripped_test_layers": {
               "type": "array",

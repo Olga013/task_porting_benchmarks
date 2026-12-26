@@ -9,6 +9,7 @@ __pycache__/
 # Local evaluation runs, results, and private oracle staging
 eval_runs/
 eval_results/
+/reports/
 private_oracles/
 
 # OS metadata

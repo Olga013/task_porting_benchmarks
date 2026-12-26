@@ -2,7 +2,7 @@
 # Bootstrap a new benchmark port folder (op-port-workflow SKILL.md: notes layout, memory split,
 # repo and authors). Safe to re-run: never overwrites existing files.
 #
-# usage: new_port.sh [--mode interactive|automatic] [--task task_<name>]
+# usage: new_port.sh [--mode interactive|automatic] [--task task_<name>] [--no-link-memory]
 #   creates notes/ skeleton (+ notes/MODE), keeps memory in notes/memory,
 #   writes $OP_AGENT_DIR/.claude/blind_paths.txt defaults; with --task also copies openproblems-bio/task_template
 #   (no history) to code/<task>, git init -b main, adds common/ as submodule, DEVIATIONS.md
@@ -11,10 +11,34 @@ set -euo pipefail
 cd -- "${OP_RUN_DIR:?Start the porter with run.sh -r run_003}"
 skills="${OP_AGENT_DIR:?Missing agent directory}/.claude/skills"
 if [[ ${1:-} == "$OP_RUN_DIR" ]]; then shift; fi
-mode=interactive; task=""
-while [ $# -gt 0 ]; do case $1 in
-  --mode) mode=$2; shift 2;; --task) task=$2; shift 2;; *) echo "unknown arg $1"; exit 2;; esac; done
+mode=interactive
+task=""
+link_memory=true
+while [ $# -gt 0 ]; do
+  case $1 in
+    --mode) mode=$2; shift 2 ;;
+    --task) task=$2; shift 2 ;;
+    --no-link-memory) link_memory=false; shift ;;
+    *) echo "unknown arg $1"; exit 2 ;;
+  esac
+done
 mkdir -p notes/memory
+
+# Link this run's Claude project to its notes without enabling auto-memory.
+if $link_memory; then
+  project_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/${CLAUDE_CODE_PROJECT_DIR_NAME:?Start the porter with run.sh}"
+  memory="$project_dir/memory"
+  mkdir -p -- "$project_dir"
+  if [[ -d "$memory" && ! -L "$memory" ]]; then
+    rmdir -- "$memory" 2>/dev/null || true  # Only removes an empty directory.
+  fi
+  if [[ ! -e "$memory" && ! -L "$memory" ]]; then
+    ln -sT -- "$OP_RUN_DIR/notes/memory" "$memory"
+  elif [[ ! "$memory" -ef "$OP_RUN_DIR/notes/memory" ]]; then
+    echo "Warning: existing memory path left unchanged: $memory" >&2
+  fi
+fi
+
 mk() { [ -e "$1" ] || { printf '%s\n' "$2" > "$1"; echo "created $1"; }; }
 today=$(date +%F)
 mk notes/MODE "$mode"

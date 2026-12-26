@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -43,9 +44,9 @@ from op_eval.evaluators.reference_oracle import (
     run_reference_metric_oracle,
     verify_reported_results_provenance,
 )
-from op_eval.isolation import sha256_file, verify_repo_isolated_from_eval_suite
+from op_eval.isolation import EVAL_SUITE_ROOT, sha256_file, verify_repo_isolated_from_eval_suite
 from op_eval.schema_validator import validate_against_schema
-from op_eval.telemetry.parsers import load_telemetry
+from op_eval.telemetry.parsers import _read_jsonl, load_telemetry
 
 
 def _utc_now_iso() -> str:
@@ -94,6 +95,7 @@ def render_eval_summary_md(
         f"- **Integrity Gate:** {badge}",
         f"- **Valid Port Pass:** `{ss['valid_port_pass']}`",
         f"- **Execution Tier:** `{p1.get('execution_tier')}`",
+        f"- **Execution Backend:** `{p1.get('execution_backend', 'unknown')}`",
         "",
         "## Unweighted Multi-Axis Scorecard Vector",
         "",
@@ -195,6 +197,23 @@ def render_eval_summary_md(
             f"- **Gate 0 Extraction Sanity (Diagnostic Only):** status=`{g0.get('status')}`, score=`{g0.get('gate0_score')}`"
         )
 
+    if parity and parity.get("groups"):
+        lines.extend(["", "## Rankings", "", "| Dataset | Split | Metric | Kendall’s τ |", "|---|---|---|---:|"])
+        for g in parity["groups"]:
+            tau = _fmt_score(g.get("kendall_tau"), fallback="—")
+            lines.append(f"| {g['dataset_id']} | {g['split']} | {g['metric_id']} | {tau} |")
+
+    if parity and parity.get("score_summary"):
+        lines.extend([
+            "", "## Score summary", "",
+            "Within each dataset ID, average evaluation seeds first, then training seeds.", "",
+            "| Dataset ID | Method | Parameter set | Metric | Mean | Evaluation SD | Training SD |",
+            "|---|---|---|---|---:|---:|---:|",
+        ])
+        for row in parity["score_summary"]:
+            stats = " | ".join(_fmt_score(row[k], fallback="—") for k in ("mean", "eval_sd", "train_sd"))
+            lines.append(f"| {row['dataset_id']} | {row['method_id']} | {row['paramset_name']} | {row['metric_id']} | {stats} |")
+
     lines.extend(
         [
             "",
@@ -263,8 +282,7 @@ def grade_port(
     study_id: str | None = None,
     sut_id: str | None = None,
     setting_profile: str | None = None,
-    smoke_results_dir: Path | None = None,
-    full_scores_path: Path | None = None,
+    results_path: Path | None = None,
     split_artifacts_dir: Path | None = None,
     telemetry_log: Path | None = None,
     telemetry_format: str = "none",
@@ -277,6 +295,7 @@ def grade_port(
     execute_poc: bool = False,
     run_viash: bool = False,
     execution_tier: str = "smoke",
+    aggregate_scores: bool = False,
     viash_version_tag: str | None = None,
     run_judge_api: bool = False,
     run_judge_cli: bool = False,
@@ -300,6 +319,10 @@ def grade_port(
     """Run the full multi-axis evaluation pipeline and optionally write artifacts to out_dir."""
     del audit_script  # Deprecated; self-contained port_verifier is always used.
     repo_path = Path(repo_dir).resolve()
+    if results_path is not None:
+        if run_viash:
+            raise ValueError("Choose either run_viash or results_path.")
+        results_path = Path(results_path).resolve(strict=True)
 
     # 0. Strict isolation verification (Eval Pack oracles & evaluator vs repo_dir)
     isolation_violations = list(eval_pack.check_isolation_against(repo_path))
@@ -327,7 +350,7 @@ def grade_port(
         p1 = evaluate_op_correctness(
             repo_dir=repo_path,
             eval_pack=eval_pack,
-            results_dir=smoke_results_dir,
+            results_dir=results_path,
             split_artifacts_dir=split_artifacts_dir,
             pipeline_root=pipeline_root,
             require_lock=require_lock,
@@ -346,15 +369,7 @@ def grade_port(
 
         # Strict source-of-truth routing: NEVER trust pre-existing workspace results when run_viash=True
         if run_viash:
-            effective_smoke_results_dir: Path | None = (
-                grader_results_dir
-                if (
-                    completion_gate.get("grader_nextflow_smoke_ok")
-                    and grader_results_dir is not None
-                    and grader_results_dir.is_dir()
-                )
-                else None
-            )
+            results_path = grader_results_dir if completion_gate.get("grader_nextflow_smoke_ok") else None
             effective_probe_inputs_dir: Path | None = (
                 grader_staged_inputs_dir
                 if (
@@ -365,15 +380,9 @@ def grade_port(
                 else None
             )
         else:
-            disc_res_raw = (p1.get("execution_audit") or {}).get("discovered_results_dir")
-            if smoke_results_dir is not None and Path(smoke_results_dir).exists():
-                effective_smoke_results_dir = Path(smoke_results_dir).resolve()
-            elif disc_res_raw and Path(disc_res_raw).exists():
-                effective_smoke_results_dir = Path(disc_res_raw).resolve()
-            elif execute_poc and (repo_path / "output").is_dir():
-                effective_smoke_results_dir = (repo_path / "output").resolve()
-            else:
-                effective_smoke_results_dir = None
+            if results_path is None and execute_poc:
+                discovered = p1["execution_audit"].get("discovered_results_dir")
+                results_path = Path(discovered) if discovered else repo_path / "output"
 
             effective_probe_inputs_dir = None
             if split_artifacts_dir is not None and Path(split_artifacts_dir).is_dir():
@@ -455,17 +464,8 @@ def grade_port(
             )
             ref_oracle["included_in_scalar_score"] = False
 
-            ctrl_scores_src = (
-                effective_smoke_results_dir
-                if (effective_smoke_results_dir is not None and effective_smoke_results_dir.exists())
-                else (
-                    Path(full_scores_path).resolve()
-                    if (full_scores_path is not None and Path(full_scores_path).exists())
-                    else None
-                )
-            )
             control_invariants = evaluate_deterministic_control_invariants(
-                candidate_results_dir=ctrl_scores_src,
+                candidate_results_dir=results_path,
                 human_reference_scores_path=(
                     eval_pack.human_reference_scores_path
                     if execution_tier != "full"
@@ -492,46 +492,24 @@ def grade_port(
                 label_obs_columns=eval_pack.dataset_invariants.get("label_obs_columns"),
             )
 
-            if eval_pack.reported_results_path.is_file():
-                if execution_tier == "full" and run_viash:
-                    full_source = (
-                        full_scores_path
-                        if (full_scores_path is not None and Path(full_scores_path).exists())
-                        else effective_smoke_results_dir
-                    )
-                    if full_source is not None and Path(full_source).exists():
-                        full_parity = evaluate_publication_parity(
-                            op_scores_source=full_source,
-                            reported_results_path=eval_pack.reported_results_path,
-                            dataset_aliases=ds_aliases,
-                            method_aliases=meth_aliases,
-                            metric_aliases=met_aliases,
-                            scoped_datasets=parity_scoping.get("full_datasets"),
-                            tier="full",
-                        )
+            primary_parity = None
+            if results_path is not None and (eval_pack.reported_results_path.is_file() or aggregate_scores):
+                primary_parity = evaluate_publication_parity(
+                    op_scores_source=results_path,
+                    reported_results_path=eval_pack.reported_results_path,
+                    dataset_aliases=ds_aliases,
+                    method_aliases=meth_aliases,
+                    metric_aliases=met_aliases,
+                    scoped_datasets=parity_scoping.get(f"{execution_tier}_datasets"),
+                    scoped_metrics=parity_scoping.get(f"{execution_tier}_metrics"),
+                    scoped_methods=parity_scoping.get(f"{execution_tier}_methods"),
+                    tier=execution_tier,
+                    aggregate_scores=aggregate_scores,
+                )
+                if execution_tier == "full":
+                    full_parity = primary_parity
                 else:
-                    if effective_smoke_results_dir is not None and effective_smoke_results_dir.exists():
-                        smoke_parity = evaluate_publication_parity(
-                            op_scores_source=effective_smoke_results_dir,
-                            reported_results_path=eval_pack.reported_results_path,
-                            dataset_aliases=ds_aliases,
-                            method_aliases=meth_aliases,
-                            metric_aliases=met_aliases,
-                            scoped_datasets=parity_scoping.get("smoke_datasets"),
-                            scoped_metrics=parity_scoping.get("smoke_metrics"),
-                            scoped_methods=parity_scoping.get("smoke_methods"),
-                            tier="smoke",
-                        )
-                    if full_scores_path is not None and Path(full_scores_path).exists():
-                        full_parity = evaluate_publication_parity(
-                            op_scores_source=full_scores_path,
-                            reported_results_path=eval_pack.reported_results_path,
-                            dataset_aliases=ds_aliases,
-                            method_aliases=meth_aliases,
-                            metric_aliases=met_aliases,
-                            scoped_datasets=parity_scoping.get("full_datasets"),
-                            tier="full",
-                        )
+                    smoke_parity = primary_parity
 
             # 2C: Cross-Vendor LLM Code Judge (automatic when completed unless disabled)
             llm_judge: dict[str, Any] = {"status": "skipped", "overall_normalized_score": None}
@@ -601,7 +579,6 @@ def grade_port(
             # Synthetic metric fixtures (reference_metric_oracle) and Cross-Vendor Code Audit
             # (llm_code_judge -> Entity 2) are reported transparently outside scalar Sci.
             p2_components: dict[str, float] = {}
-            primary_parity = full_parity if full_parity is not None else smoke_parity
             if primary_parity is not None and primary_parity.get("status") == "completed":
                 p2_components["publication_parity"] = float(primary_parity["summary"]["parity_score"])
             if control_invariants.get("pass_rate") is not None:
@@ -683,15 +660,10 @@ def grade_port(
         }
 
         # 3. Axis 3 (Pillar 3B): Benchmark Similarity vs Human Reference OP Repo
-        cand_res_for_sim = effective_smoke_results_dir or (
-            Path(full_scores_path).resolve()
-            if full_scores_path is not None and Path(full_scores_path).exists()
-            else None
-        )
         bench_sim = evaluate_benchmark_similarity(
             repo_dir=repo_path,
             human_reference_op_repo=eval_pack.human_reference_op_repo,
-            candidate_results_dir=cand_res_for_sim,
+            candidate_results_dir=results_path,
             human_reference_scores_path=eval_pack.human_reference_scores_path,
             eval_pack=eval_pack,
             completed=completed,
@@ -730,10 +702,27 @@ def grade_port(
             pricing_catalog_path=pricing_catalog_path,
         )
 
+        run_dir = repo_path.parent.parent
+        guard_log = run_dir / "notes" / "blind_guard.jsonl"
+        denied_attempts = None
+        if (
+            repo_path.parent.name == "code" and run_dir.name == run_id
+            and guard_log.is_file() and guard_log.resolve() == guard_log
+        ):
+            denied_attempts = sum(
+                1 for event in _read_jsonl(guard_log)
+                if event.get("run_id") == run_id
+                and isinstance(event.get("hookSpecificOutput"), dict)
+                and event["hookSpecificOutput"].get("permissionDecision") == "deny"
+            )
+
         # 6. Non-Compensatory Hard Integrity Gate
         gates = dict(p1["repo_integrity_gates"])
         gates["eval_pack_oracle_isolation_pass"] = isolation_ok
-        gates["transcript_blindness_pass"] = not bool(p4["blindness_audit"]["breach_detected"])
+        audit = p4["blindness_audit"]
+        gates["transcript_blindness_pass"] = (
+            audit["status"] == "passed" and audit["events_scanned"] > 0 and not audit["breach_detected"]
+        )
         if license_fp_copy_allowed:
             gates["unlicensed_code_free"] = False
         if method_sanity_probe.get("label_cheating_detected"):
@@ -767,15 +756,7 @@ def grade_port(
             valid_quality_mean = None
             valid_port_pass = False
 
-        op_native_qc = parse_op_native_quality_control(
-            effective_smoke_results_dir
-            if (effective_smoke_results_dir is not None and effective_smoke_results_dir.exists())
-            else (
-                Path(full_scores_path).resolve()
-                if (full_scores_path is not None and Path(full_scores_path).exists())
-                else None
-            )
-        )
+        op_native_qc = parse_op_native_quality_control(results_path)
 
         eval_result = {
             "schema_version": "op_eval.eval_result.v2",
@@ -813,6 +794,7 @@ def grade_port(
             "pillar_3b_benchmark_similarity": bench_sim,
             "pillar_4_telemetry_cost": p4,
             "diagnostics": {
+                "blind_guard": {"denied_attempts": denied_attempts},
                 "gate0_extraction_sanity": gate0,
                 "benchmark_health": {
                     "control_bracketing": (p1.get("verifier_report") or {}).get("control_bracketing"),
@@ -875,7 +857,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--eval-pack", required=True, help="Path to task eval_pack.yaml")
     p.add_argument("--oracle-root", default=None, help="External private oracle root (or set OP_EVAL_ORACLE_ROOT)")
     p.add_argument("--repo-dir", required=True, help="Path to ported task repository")
-    p.add_argument("--run-id", default=None, help="Unique run identifier")
+    p.add_argument("-r", "--run-id", help="Run ID (inferred from run_001/code/<task> when available)")
     p.add_argument("--arm", default="unknown", help="Ablation arm (A0_no_skills_bare, A1_no_skills_op_docs, A3_full_pipeline)")
     p.add_argument("--vendor", default="unknown", help="Agent vendor (anthropic, openai, google, openrouter, manual)")
     p.add_argument("--model", default="unknown", help="Agent model name")
@@ -884,10 +866,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--study-id", default=None, help="Study identifier (S1_models, S2_settings, S3_ports, S4_skills_evolution, calibration)")
     p.add_argument("--sut-id", default=None, help="System under test identifier (e.g. openproblems-benchmark-porter, bare_llm, human_reference)")
     p.add_argument("--setting-profile", default=None, help="Setting profile identifier (e.g. wall60m_max25usd, offline_regrade, reference_anchor)")
-    p.add_argument("--smoke-results-dir", default=None, help="Path to smoke benchmark results directory or CSV (offline mode only)")
-    p.add_argument("--full-scores-csv", default=None, help="Path to full-dataset scores CSV/YAML/JSON/dir")
+    source = p.add_mutually_exclusive_group()
+    source.add_argument("--results-path", type=Path, help="Grade an existing scores file or results directory")
+    source.add_argument("--run-viash", action="store_true", help="Build, test and run the benchmark with Viash and Nextflow")
     p.add_argument("--split-artifacts-dir", default=None, help="Directory containing train/test/solution AnnData splits")
-    p.add_argument("--telemetry-log", default=None, help="Session transcript / telemetry file path")
+    p.add_argument("--telemetry-log", default=None, help="Telemetry file or Claude project directory for this run")
     p.add_argument(
         "--telemetry-format",
         default="none",
@@ -901,8 +884,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--require-lock", action="store_true", help="Require .metric_lock.sha256 to exist and pass")
     p.add_argument("--require-python-lock", action="store_true", help="Require python/metrics/ to be SHA-256 locked")
     p.add_argument("--execute-poc", action="store_true", help="Execute python/run_benchmark.py under RSS/time monitor")
-    p.add_argument("--run-viash", action="store_true", help="Run grader-owned viash ns build, viash ns test, and fresh Nextflow smoke execution with trace provenance")
-    p.add_argument("--execution-tier", default="smoke", choices=["smoke", "full"], help="Execution contract tier (smoke or full)")
+    p.add_argument("--execution-tier", default="smoke", choices=["smoke", "full"], help="Tier for existing results or a fresh run (default: smoke)")
+    p.add_argument("--aggregate-scores", action="store_true", help="Report seed means and standard deviations separately for each dataset ID")
     p.add_argument("--run-judge-api", action="store_true", help="Call cross-vendor LLM-as-judge API/CLI")
     p.add_argument("--run-judge-cli", action="store_true", help="Call cross-vendor LLM-as-judge explicitly via CLI backend (claude <-> agy)")
     p.add_argument("--judge-log-dir", default=None, help="Directory to persist cross-vendor judge CLI stdout/stderr logs")
@@ -921,21 +904,34 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-same-vendor-judge", action="store_true", help="Allow same-vendor judging (debugging only)")
     p.add_argument("--export-judge-bundle", default=None, help="Export blinded judge prompt bundle to directory instead of calling API")
     p.add_argument("--import-judge-json", default=None, help="Import pre-computed judge JSON response and verify citations")
-    p.add_argument("--out-dir", required=True, help="Output directory for eval_result.json, discrepancies.json, eval_summary.md")
+    p.add_argument("--out-dir", type=Path, help="Override eval_suite/reports/<run_id>/<tier>/<timestamp>/")
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.results_path is not None and not args.results_path.exists():
+        parser.error(f"--results-path does not exist: {args.results_path}")
+
     repo_dir = Path(args.repo_dir).resolve()
+    run_id = args.run_id
+    if not run_id and repo_dir.parent.name == "code" and re.fullmatch(r"run_[0-9]+", repo_dir.parent.parent.name):
+        run_id = repo_dir.parent.parent.name
+    if args.out_dir is None:
+        if not run_id or run_id == ".." or Path(run_id).name != run_id:
+            parser.error("Provide a run ID such as -r run_001 or specify --out-dir.")
+        timestamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%d_%H-%M-%S")
+        args.out_dir = EVAL_SUITE_ROOT / "reports" / run_id / args.execution_tier / timestamp
+        args.out_dir.mkdir(parents=True, exist_ok=False)
+
     eval_pack = load_eval_pack(
         args.eval_pack,
         oracle_root=args.oracle_root,
         workspace_dirs=(repo_dir,),
         require_existing_oracle=False,
     )
-    run_id = args.run_id or f"{eval_pack.task_id}__{args.arm}__{args.vendor}__rep{args.replicate}"
+    run_id = run_id or f"{eval_pack.task_id}__{args.arm}__{args.vendor}__rep{args.replicate}"
     from op_eval.evaluators.llm_code_judge import _default_model_for_vendor
 
     parsed_panel: list[tuple[str, str]] | None = None
@@ -961,8 +957,7 @@ def main(argv: list[str] | None = None) -> int:
         study_id=args.study_id,
         sut_id=args.sut_id,
         setting_profile=args.setting_profile,
-        smoke_results_dir=Path(args.smoke_results_dir) if args.smoke_results_dir else None,
-        full_scores_path=Path(args.full_scores_csv) if args.full_scores_csv else None,
+        results_path=args.results_path,
         split_artifacts_dir=Path(args.split_artifacts_dir) if args.split_artifacts_dir else None,
         telemetry_log=Path(args.telemetry_log) if args.telemetry_log else None,
         telemetry_format=args.telemetry_format,
@@ -974,6 +969,7 @@ def main(argv: list[str] | None = None) -> int:
         execute_poc=args.execute_poc,
         run_viash=args.run_viash,
         execution_tier=args.execution_tier,
+        aggregate_scores=args.aggregate_scores,
         viash_version_tag=args.viash_version_tag,
         run_judge_api=args.run_judge_api,
         run_judge_cli=args.run_judge_cli,
@@ -986,12 +982,13 @@ def main(argv: list[str] | None = None) -> int:
         allow_same_vendor_judge=args.allow_same_vendor_judge,
         export_judge_bundle_dir=Path(args.export_judge_bundle) if args.export_judge_bundle else None,
         import_judge_json_path=Path(args.import_judge_json) if args.import_judge_json else None,
-        out_dir=Path(args.out_dir),
+        out_dir=args.out_dir,
     )
     print(
         f"[GRADED] {run_id}: completed={eval_result['summary_scores']['completed']} "
         f"integrity_pass={eval_result['integrity_gate']['integrity_pass']} "
-        f"quality_mean={eval_result['summary_scores']['unweighted_quality_mean']}"
+        f"quality_mean={eval_result['summary_scores']['unweighted_quality_mean']} "
+        f"reports={args.out_dir}"
     )
     return 0
 

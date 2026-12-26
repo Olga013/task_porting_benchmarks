@@ -184,20 +184,40 @@ def _find_discrepancy_sibling(base_dir: Path, run_id: str) -> dict[str, Any] | N
     return None
 
 
-def load_graded_runs(input_paths: list[Path]) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+RunKey = tuple[str, str, str]
+
+
+def run_key(obj: dict[str, Any]) -> RunKey:
+    return (
+        obj.get("task_id", ""),
+        obj["run_id"],
+        (obj.get("pillar_1_op_correctness") or {}).get("execution_tier", ""),
+    )
+
+
+def load_graded_runs(
+    input_paths: list[Path], *, execution_tier: str = "full",
+) -> tuple[list[dict[str, Any]], dict[RunKey, dict[str, Any]]]:
     """Load eval_result.json and matching discrepancies.json from directories or JSONL files."""
-    by_run_id: dict[str, dict[str, Any]] = {}
+    by_run: dict[RunKey, dict[str, Any]] = {}
     anonymous_results: list[dict[str, Any]] = []
-    discrepancy_by_run: dict[str, dict[str, Any]] = {}
+    discrepancy_by_run: dict[RunKey, dict[str, Any]] = {}
 
     def _record(obj: dict[str, Any], disc_search_dir: Path) -> None:
+        if (obj.get("pillar_1_op_correctness") or {}).get("execution_tier") != execution_tier:
+            return
         rid = str(obj.get("run_id") or "")
         if rid:
-            by_run_id[rid] = obj
-            if rid not in discrepancy_by_run:
-                disc = _find_discrepancy_sibling(disc_search_dir, rid)
-                if disc is not None:
-                    discrepancy_by_run[rid] = disc
+            key = run_key(obj)
+            previous = by_run.get(key, {})
+            if obj.get("timestamp_utc", "") < previous.get("timestamp_utc", ""):
+                return
+            by_run[key] = obj
+            disc = _find_discrepancy_sibling(disc_search_dir, rid)
+            if disc is not None:
+                discrepancy_by_run[key] = disc
+            else:
+                discrepancy_by_run.pop(key, None)
         else:
             anonymous_results.append(obj)
 
@@ -217,7 +237,7 @@ def load_graded_runs(input_paths: list[Path]) -> tuple[list[dict[str, Any]], dic
                 obj = json.loads(res_p.read_text(encoding="utf-8"))
                 _record(obj, res_p.parent)
 
-    eval_results = [*by_run_id.values(), *anonymous_results]
+    eval_results = [*by_run.values(), *anonymous_results]
     return eval_results, discrepancy_by_run
 
 
@@ -225,10 +245,10 @@ def upsert_registry_jsonl(
     registry_path: Path,
     eval_results: list[dict[str, Any]],
 ) -> Path:
-    """Upsert eval_result records by run_id into unified_registry.jsonl atomically."""
+    """Upsert records by task, run and execution tier atomically."""
     reg_p = Path(registry_path)
     reg_p.parent.mkdir(parents=True, exist_ok=True)
-    merged: dict[str, dict[str, Any]] = {}
+    merged: dict[RunKey, dict[str, Any]] = {}
     anonymous: list[dict[str, Any]] = []
 
     if reg_p.is_file():
@@ -238,14 +258,14 @@ def upsert_registry_jsonl(
             obj = json.loads(line)
             rid = str(obj.get("run_id") or "")
             if rid:
-                merged[rid] = obj
+                merged[run_key(obj)] = obj
             else:
                 anonymous.append(obj)
 
     for obj in eval_results:
         rid = str(obj.get("run_id") or "")
         if rid:
-            merged[rid] = obj
+            merged[run_key(obj)] = obj
         else:
             anonymous.append(obj)
 
@@ -412,32 +432,34 @@ def _compute_skills_lift(
 
 def _build_discrepancy_matrix(
     eval_results: list[dict[str, Any]],
-    discrepancy_by_run: dict[str, dict[str, Any]],
+    discrepancy_by_run: dict[RunKey, dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """Classify discrepancies into TASK_INHERENT vs MODEL_OR_ARM_INDUCED across valid completed runs."""
     valid_runs_by_task: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    run_meta_by_id: dict[str, dict[str, Any]] = {}
+    run_meta: dict[RunKey, dict[str, Any]] = {}
     for r in eval_results:
         rid = str(r.get("run_id") or "")
         if not rid:
             continue
-        run_meta_by_id[rid] = r
+        run_meta[run_key(r)] = r
         if _is_run_completed(r) and (r.get("integrity_gate") or {}).get("integrity_pass"):
             valid_runs_by_task[str(r.get("task_id") or "unknown")].append(r)
 
-    grouped_hits: dict[tuple[str, str | None, str | None, str], list[dict[str, Any]]] = defaultdict(list)
-    for rid, dlog in discrepancy_by_run.items():
-        rmeta = run_meta_by_id.get(rid)
+    grouped_hits: dict[tuple[str | None, ...], list[dict[str, Any]]] = defaultdict(list)
+    for run, dlog in discrepancy_by_run.items():
+        rmeta = run_meta.get(run)
         if rmeta is None:
             continue
         task_id = str(rmeta.get("task_id") or "unknown")
         m = rmeta.get("metadata") or {}
         is_valid = bool(_is_run_completed(rmeta) and (rmeta.get("integrity_gate") or {}).get("integrity_pass"))
         for d in dlog.get("discrepancies") or []:
-            key = (task_id, d.get("metric_id"), d.get("method_id"), d["root_cause_category"])
+            paramset = (d.get("evidence") or {}).get("paramset_name") or "default"
+            key = (task_id, d["root_cause_category"], d.get("dataset_id"),
+                   d.get("metric_id"), d.get("method_id"), paramset)
             grouped_hits[key].append(
                 {
-                    "run_id": rid,
+                    "run_key": run,
                     "arm": m.get("arm", "unknown"),
                     "vendor": m.get("vendor", "unknown"),
                     "model": m.get("model", "unknown"),
@@ -447,11 +469,11 @@ def _build_discrepancy_matrix(
             )
 
     matrix: list[dict[str, Any]] = []
-    for (task_id, metric_id, method_id, root_cause), hits in sorted(
-        grouped_hits.items(), key=lambda kv: (kv[0][0], kv[0][3], str(kv[0][1]), str(kv[0][2]))
+    for (task_id, root_cause, dataset_id, metric_id, method_id, paramset), hits in sorted(
+        grouped_hits.items(), key=lambda kv: tuple(map(str, kv[0]))
     ):
         total_valid_task_runs = len(valid_runs_by_task.get(task_id) or [])
-        valid_hit_runs = {h["run_id"] for h in hits if h["integrity_pass"]}
+        valid_hit_runs = {h["run_key"] for h in hits if h["integrity_pass"]}
         valid_vendors = sorted({str(h["vendor"]) for h in hits if h["integrity_pass"]})
         all_arms = sorted({str(h["arm"]) for h in hits})
         all_models = sorted({str(h["model"]) for h in hits})
@@ -467,8 +489,10 @@ def _build_discrepancy_matrix(
         matrix.append(
             {
                 "task_id": task_id,
+                "dataset_id": dataset_id,
                 "metric_id": metric_id,
                 "method_id": method_id,
+                "paramset_name": paramset,
                 "root_cause_category": root_cause,
                 "attribution": attribution,
                 "valid_run_prevalence": round(valid_prevalence, 4),
@@ -574,11 +598,12 @@ def render_benchmark_report_md(report: dict[str, Any]) -> str:
     if not report["discrepancy_matrix"]:
         lines.append("- No discrepancies recorded across runs.")
     else:
-        lines.append("| Task | Metric | Method | Root Cause | Attribution | Valid Prevalence | Vendors | Arms |")
-        lines.append("|---|---|---|---|---|---:|---|---|")
+        lines.append("| Task | Dataset | Metric | Method | Paramset | Root Cause | Attribution | Valid Prevalence | Vendors | Arms |")
+        lines.append("|---|---|---|---|---|---|---|---:|---|---|")
         for row in report["discrepancy_matrix"]:
             lines.append(
-                f"| `{row['task_id']}` | `{row['metric_id'] or '-'}` | `{row['method_id'] or '-'}` | "
+                f"| `{row['task_id']}` | `{row['dataset_id'] or '-'}` | `{row['metric_id'] or '-'}` | "
+                f"`{row['method_id'] or '-'}` | `{row['paramset_name']}` | "
                 f"`{row['root_cause_category']}` | **{row['attribution']}** | "
                 f"{row['valid_run_prevalence']:.0%} ({row['valid_hit_count']}/{row['total_valid_task_runs']}) | "
                 f"{', '.join(row['vendors_affected']) or '-'} | {', '.join(row['arms_affected'])} |"
@@ -592,9 +617,10 @@ def aggregate_benchmark_runs(
     input_paths: list[Path],
     out_dir: Path | None = None,
     registry_jsonl: Path | None = None,
+    execution_tier: str = "full",
 ) -> dict[str, Any]:
     """Aggregate graded v1/v2 eval_result records into leaderboard, Study 1-4 breakdowns, Skills lift, and discrepancy matrix."""
-    eval_results, discrepancy_by_run = load_graded_runs(input_paths)
+    eval_results, discrepancy_by_run = load_graded_runs(input_paths, execution_tier=execution_tier)
 
     if registry_jsonl is not None:
         upsert_registry_jsonl(registry_jsonl, eval_results)
@@ -953,22 +979,38 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--out-dir", required=True, help="Output directory for leaderboard.json, summary_table.csv, benchmark_report.md")
     p.add_argument("--registry-jsonl", default=None, help="Optional unified_registry.jsonl path to upsert aggregated records")
+    p.add_argument("--execution-tier", choices=["full", "smoke"], default="full", help="Tier for JSONL inputs (default: full)")
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    report = aggregate_benchmark_runs(
-        input_paths=[Path(x) for x in args.inputs],
-        out_dir=Path(args.out_dir),
-        registry_jsonl=Path(args.registry_jsonl) if args.registry_jsonl else None,
-    )
-    print(
-        f"[REPORT] Aggregated {report['total_runs']} run(s) "
-        f"(completed={report['total_completed']}, integrity_pass={report['total_integrity_pass']}, "
-        f"valid={report['total_valid_ports']}, quarantined={report['total_quarantined']})"
-    )
+    # Custom output directories may omit the tier from the path.
+    by_tier = defaultdict(list)
+    for path in map(Path, args.inputs):
+        files = sorted(path.rglob("eval_result.json")) if path.is_dir() else [path]
+        for file in files:
+            if file.suffix == ".jsonl":
+                tier = args.execution_tier
+            else:
+                result = json.loads(file.read_text(encoding="utf-8"))
+                tier = result["pillar_1_op_correctness"]["execution_tier"]
+            by_tier[tier if tier in ("smoke", "full") else ""].append(file)
+
+    for tier, files in by_tier.items():
+        out_dir = Path(args.out_dir) / tier
+        report = aggregate_benchmark_runs(
+            input_paths=files,
+            execution_tier=tier,
+            out_dir=out_dir,
+            registry_jsonl=Path(args.registry_jsonl) if args.registry_jsonl else None,
+        )
+        print(
+            f"[REPORT] Aggregated {report['total_runs']} run(s) in {out_dir} "
+            f"(completed={report['total_completed']}, integrity_pass={report['total_integrity_pass']}, "
+            f"valid={report['total_valid_ports']}, quarantined={report['total_quarantined']})"
+        )
     return 0
 
 

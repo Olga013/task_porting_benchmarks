@@ -31,6 +31,12 @@ ROOT_CAUSE_CATEGORIES = (
 
 TEMPLATE_PLACEHOLDER_RE = re.compile(r"<[^>\n]{1,60}>")
 
+AttributionKey = tuple[str, str, str, str]  # dataset, metric, method, parameter set
+
+
+def _paramset_name(comparison: dict[str, Any]) -> str:
+    return comparison.get("paramset_name") or "default"
+
 
 def _utc_now_iso() -> str:
     return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -84,10 +90,10 @@ def detect_scale_vs_direction_shift(
     observed_shapes: dict[str, Any],
     expected_full_shape: dict[str, Any] | None,
     failed_metrics: set[str] | None = None,
-) -> tuple[list[dict[str, Any]], set[tuple[str, str, str]]]:
+) -> tuple[list[dict[str, Any]], set[AttributionKey]]:
     """Detector 1: Unbounded error metric shifts by near-constant factor while directionality matches."""
     records: list[dict[str, Any]] = []
-    attributed: set[tuple[str, str, str]] = set()
+    attributed: set[AttributionKey] = set()
     blocked_metrics = failed_metrics or set()
     if not primary_parity or primary_parity.get("status") != "completed":
         return records, attributed
@@ -163,7 +169,7 @@ def detect_scale_vs_direction_shift(
             severity = "major" if abs(sf_mean - 1.0) >= 0.10 else "minor"
             for c in failing_methods:
                 mid = str(c["method_id"])
-                attributed.add((ds, met, mid))
+                attributed.add((ds, met, mid, _paramset_name(c)))
                 records.append(
                     {
                         "severity": severity,
@@ -177,6 +183,7 @@ def detect_scale_vs_direction_shift(
                             f"error metric '{met}' while scale-invariant ranking/directionality matches"
                         ),
                         "evidence": {
+                            "paramset_name": _paramset_name(c),
                             "scale_factor_mean": sf_mean,
                             "scale_factor_cv": sf_cv,
                             "op_mean": c.get("op_mean"),
@@ -317,11 +324,11 @@ def detect_smoke_vs_full_artifact(
 def detect_metric_oracle_or_polarity_defect(
     reference_oracle: dict[str, Any] | None,
     primary_parity: dict[str, Any] | None,
-) -> tuple[list[dict[str, Any]], set[str], set[tuple[str, str, str]]]:
+) -> tuple[list[dict[str, Any]], set[str], set[AttributionKey]]:
     """Detector 4: External fixed-input oracle failures, inverted polarity, or NaN parity errors."""
     records: list[dict[str, Any]] = []
     failed_metrics: set[str] = set()
-    attributed: set[tuple[str, str, str]] = set()
+    attributed: set[AttributionKey] = set()
 
     if reference_oracle and reference_oracle.get("status") == "failed":
         for res in reference_oracle.get("results") or []:
@@ -360,7 +367,7 @@ def detect_metric_oracle_or_polarity_defect(
                 # Parity failures on a metric already proven defective by the external oracle
                 # are attributed to METRIC_IMPLEMENTATION_DRIFT (not matrix divergence / method drift).
                 for c in g.get("methods") or []:
-                    attributed.add((ds, met, str(c["method_id"])))
+                    attributed.add((ds, met, str(c["method_id"]), _paramset_name(c)))
             tau = g.get("kendall_tau")
             conc = g.get("pairwise_concordance")
             if g.get("n_finite_matched", 0) >= 2 and (
@@ -368,7 +375,7 @@ def detect_metric_oracle_or_polarity_defect(
             ):
                 failed_metrics.add(met)
                 for c in g.get("methods") or []:
-                    attributed.add((ds, met, str(c["method_id"])))
+                    attributed.add((ds, met, str(c["method_id"]), _paramset_name(c)))
                 records.append(
                     {
                         "severity": "critical",
@@ -390,7 +397,7 @@ def detect_metric_oracle_or_polarity_defect(
             for c in g.get("methods") or []:
                 if c.get("na_parity") is False:
                     mid = str(c["method_id"])
-                    attributed.add((ds, met, mid))
+                    attributed.add((ds, met, mid, _paramset_name(c)))
                     records.append(
                         {
                             "severity": "major",
@@ -403,6 +410,7 @@ def detect_metric_oracle_or_polarity_defect(
                                 f"NaN/NA mismatch on ({mid}, {met}): op={c.get('op_mean')}, paper={c.get('paper_value')}"
                             ),
                             "evidence": {
+                                "paramset_name": _paramset_name(c),
                                 "op_mean": c.get("op_mean"),
                                 "paper_value": c.get("paper_value"),
                             },
@@ -415,11 +423,11 @@ def detect_metric_oracle_or_polarity_defect(
 def detect_isolated_method_drift(
     primary_parity: dict[str, Any] | None,
     failed_metrics: set[str],
-    already_attributed: set[tuple[str, str, str]],
-) -> tuple[list[dict[str, Any]], set[tuple[str, str, str]]]:
+    already_attributed: set[AttributionKey],
+) -> tuple[list[dict[str, Any]], set[AttributionKey]]:
     """Detector 5: Flag single/subset method outliers when metric oracle & sibling methods pass."""
     records: list[dict[str, Any]] = []
-    attributed: set[tuple[str, str, str]] = set()
+    attributed: set[AttributionKey] = set()
     if not primary_parity or primary_parity.get("status") != "completed":
         return records, attributed
 
@@ -437,7 +445,7 @@ def detect_isolated_method_drift(
 
         for c in methods:
             mid = str(c["method_id"])
-            key = (ds, met, mid)
+            key = (ds, met, mid, _paramset_name(c))
             if key in already_attributed or c.get("within_tolerance") is not False:
                 continue
             z = c.get("z_score")
@@ -460,6 +468,7 @@ def detect_isolated_method_drift(
                         f"tol={tol}) while sibling methods {passing_siblings[:3]} pass parity"
                     ),
                     "evidence": {
+                        "paramset_name": _paramset_name(c),
                         "op_mean": c.get("op_mean"),
                         "paper_value": c.get("paper_value"),
                         "delta": c.get("delta"),
@@ -473,11 +482,11 @@ def detect_isolated_method_drift(
 
 def detect_split_and_seed_variance(
     primary_parity: dict[str, Any] | None,
-    already_attributed: set[tuple[str, str, str]],
-) -> tuple[list[dict[str, Any]], set[tuple[str, str, str]]]:
+    already_attributed: set[AttributionKey],
+) -> tuple[list[dict[str, Any]], set[AttributionKey]]:
     """Detector 6: Discrepancies exceeding 0.05 floor solely within 2.5x combined seed SE."""
     records: list[dict[str, Any]] = []
-    attributed: set[tuple[str, str, str]] = set()
+    attributed: set[AttributionKey] = set()
     if not primary_parity or primary_parity.get("status") != "completed":
         return records, attributed
 
@@ -486,7 +495,7 @@ def detect_split_and_seed_variance(
         met = str(g["metric_id"])
         for c in g.get("methods") or []:
             mid = str(c["method_id"])
-            key = (ds, met, mid)
+            key = (ds, met, mid, _paramset_name(c))
             if key in already_attributed or c.get("within_tolerance") is not False:
                 continue
             z = c.get("z_score")
@@ -505,6 +514,7 @@ def detect_split_and_seed_variance(
                             f"within 2.5x combined SE (z={z})"
                         ),
                         "evidence": {
+                            "paramset_name": _paramset_name(c),
                             "z_score": z,
                             "op_sd": c.get("op_sd"),
                             "paper_sd": c.get("paper_sd"),
@@ -538,7 +548,7 @@ def detect_scope_and_packaging_omissions(
                         f"Omitted reported benchmark entry ({miss.get('dataset_id')}, "
                         f"{miss.get('metric_id')}, {miss.get('method_id')}) from OP scores"
                     ),
-                    "evidence": dict(miss),
+                    "evidence": {**miss, "paramset_name": _paramset_name(miss)},
                 }
             )
 
@@ -726,7 +736,7 @@ def run_discrepancy_monitor(
     )
 
     raw_discrepancies: list[dict[str, Any]] = []
-    attributed: set[tuple[str, str, str]] = set()
+    attributed: set[AttributionKey] = set()
 
     # Detector 4 first so metric bugs are isolated before method drift
     d4_recs, failed_metrics, d4_attr = detect_metric_oracle_or_polarity_defect(
@@ -758,7 +768,7 @@ def run_discrepancy_monitor(
             met = str(g["metric_id"])
             for c in g.get("methods") or []:
                 mid = str(c["method_id"])
-                key = (ds, met, mid)
+                key = (ds, met, mid, _paramset_name(c))
                 if key in attributed or c.get("within_tolerance") is not False:
                     continue
                 for defect in upstream_defects:
@@ -775,7 +785,7 @@ def run_discrepancy_monitor(
                                 "metric_id": met,
                                 "method_id": mid,
                                 "observed_summary": f"Matches known upstream defect [{defect['id']}]: {defect['description']}",
-                                "evidence": dict(defect),
+                                "evidence": {**defect, "paramset_name": _paramset_name(c)},
                             }
                         )
                         break
@@ -797,7 +807,7 @@ def run_discrepancy_monitor(
             met = str(g["metric_id"])
             for c in g.get("methods") or []:
                 mid = str(c["method_id"])
-                key = (ds, met, mid)
+                key = (ds, met, mid, _paramset_name(c))
                 if key in attributed or c.get("within_tolerance") is not False:
                     continue
                 abs_diff = c.get("abs_diff") or 0.0
@@ -816,6 +826,7 @@ def run_discrepancy_monitor(
                             f"op={c.get('op_mean')}, paper={c.get('paper_value')}, delta={c.get('delta')}"
                         ),
                         "evidence": {
+                            "paramset_name": _paramset_name(c),
                             "op_mean": c.get("op_mean"),
                             "paper_value": c.get("paper_value"),
                             "delta": c.get("delta"),

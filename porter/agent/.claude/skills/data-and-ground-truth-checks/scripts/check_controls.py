@@ -7,7 +7,8 @@ usage: python3 check_controls.py <task_repo> <run_results_dir> [--min-gap 0.1]
 Control type and metric direction come from the task's src/ configs:
   - control_methods/*/config.vsh.yaml: summary contains "positive" or "negative"
   - metrics/*/config.vsh.yaml: info.metrics[].maximize
-Per dataset x metric:
+Per dataset x normalization x split x metric:
+  FAIL  a configured control is missing
   FAIL  a control has a null value while some method has a value
   FAIL  the positive control is not better than every negative control
   WARN  relative gap (pos - best neg) / (|pos| + |best neg|) < --min-gap
@@ -53,30 +54,35 @@ for name, kind in sorted(controls.items()):
 c.check(any(k == "positive" for k in controls.values()), "at least one positive control")
 c.check(any(k == "negative" for k in controls.values()), "at least one negative control")
 
-scores = yaml.safe_load(open(os.path.join(a.results_dir, "score_uns.yaml")))
-# (dataset, metric) -> {method_or_paramset: value}
-table = defaultdict(dict)
+scores = yaml.safe_load(open(os.path.join(a.results_dir, "score_uns.yaml"))) or []
+# Keep every repeat, including rows with the same method and parameter set.
+table = defaultdict(list)
 for s in scores:
+    norm = s.get("normalization_id") or "default"
     run = s.get("paramset_name") or s["method_id"]
-    for mid, v in zip(s["metric_ids"], s["metric_values"]):
+    for mid, v in zip(s["metric_ids"], s["metric_values"], strict=True):
         v = None if v is None or (isinstance(v, float) and not math.isfinite(v)) else float(v)
-        table[(s["dataset_id"], mid)][(s["method_id"], run)] = v
+        table[(s["dataset_id"], norm, s.get("split") or "default", mid)].append((s["method_id"], run, v))
 
-for (ds, metric), vals in sorted(table.items()):
-    c.group(f"{ds}/{metric}")
+c.group("results")
+c.check(bool(table), "score results are not empty")
+for (ds, norm, split, metric), vals in sorted(table.items()):
+    c.group(f"{ds}/{norm}/{split}/{metric}")
+    observed = {method for method, _, _ in vals}
+    for name in sorted(controls.keys() - observed):
+        c.check(False, f"missing control: {name}")
     if metric not in maximize:
         c.check(False, "metric direction unknown (not in any metrics config)", warn=True)
         continue
     sign = 1 if maximize[metric] else -1
-    if all(v is None for v in vals.values()):
+    if all(v is None for _, _, v in vals):
         c.check(False, "all values null (metric not applicable to this dataset?)", warn=True)
         continue
-    pos = {r: v for (m, r), v in vals.items() if controls.get(m) == "positive"}
-    neg = {r: v for (m, r), v in vals.items() if controls.get(m) == "negative"}
-    for r, v in {**pos, **neg}.items():
-        c.check(v is not None, f"control {r} has a value ({v})")
-    pos_v = [v for v in pos.values() if v is not None]
-    neg_v = [v for v in neg.values() if v is not None]
+    for m, _, v in vals:
+        if m in controls:
+            c.check(v is not None, f"control {m} has a value ({v})")
+    pos_v = [v for m, _, v in vals if controls.get(m) == "positive" and v is not None]
+    neg_v = [v for m, _, v in vals if controls.get(m) == "negative" and v is not None]
     if not pos_v or not neg_v:
         continue
     worst_pos = min(pos_v, key=lambda v: sign * v)
@@ -87,7 +93,7 @@ for (ds, metric), vals in sorted(table.items()):
         gap = abs(worst_pos - best_neg) / (abs(worst_pos) + abs(best_neg) + 1e-12)
         c.check(gap >= a.min_gap, f"relative gap {gap:.2f} >= {a.min_gap}", warn=True)
     lo, hi = sorted([worst_pos, best_neg])
-    outside = [r for (m, r), v in vals.items() if m not in controls and v is not None and not lo <= v <= hi]
+    outside = {r for m, r, v in vals if m not in controls and v is not None and not lo <= v <= hi}
     if outside:
         c.info(f"outside the control range: {', '.join(sorted(outside))}")
 

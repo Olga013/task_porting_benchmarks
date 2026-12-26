@@ -31,6 +31,16 @@ public_inputs:
   # Optional: supply a validated blind paper_spec.yaml to evaluate Gates 1-5 independently of Gate 0
   blind_paper_spec_path: null
 
+# For full runs with prepared splits, uncomment this block and add one entry per
+# dataset_id. Supply absolute paths or paths relative to this evaluation pack.
+# full_execution_contracts:
+#   pbmc_split01:
+#     params:
+#       id: pbmc_split01
+#       input_train: data/pbmc_split01/train.anndata.zarr
+#       input_test: data/pbmc_split01/test.anndata.zarr
+#       input_solution: data/pbmc_split01/solution.anndata.zarr
+
 private_oracle:
   # Supports ${OP_EVAL_ORACLE_ROOT} expansion or --oracle-root CLI base directory.
   reported_results_path: "${OP_EVAL_ORACLE_ROOT}/example_holdout_task/reported_results.json"

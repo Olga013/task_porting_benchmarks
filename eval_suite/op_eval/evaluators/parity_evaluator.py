@@ -10,29 +10,14 @@ from __future__ import annotations
 import csv
 import json
 import math
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-import yaml
 from scipy.stats import kendalltau, spearmanr
 
-
-class _PermissiveSafeLoader(yaml.SafeLoader):
-    """YAML SafeLoader that strips unknown Groovy/Viash tags without executing code."""
-
-
-def _construct_undefined_tag(loader: yaml.SafeLoader, node: yaml.Node) -> Any:
-    if isinstance(node, yaml.ScalarNode):
-        return loader.construct_scalar(node)
-    if isinstance(node, yaml.SequenceNode):
-        return loader.construct_sequence(node)
-    if isinstance(node, yaml.MappingNode):
-        return loader.construct_mapping(node)
-    return None
-
-
-_PermissiveSafeLoader.add_constructor(None, _construct_undefined_tag)
+from op_eval.evaluators.port_verifier import load_score_yaml
 
 
 def _parse_float_or_nan(val: Any) -> float:
@@ -87,10 +72,13 @@ def load_op_score_rows(source_path: str | Path) -> list[dict[str, Any]]:
 
     # 6. Recursive score_uns.yaml
     yaml_files = sorted(path.rglob("score_uns.yaml"))
+    seen_run_ids: set[str] = set()
     for yp in yaml_files:
         try:
-            rows.extend(_load_single_score_file(yp))
+            rows.extend(_load_single_score_file(yp, seen_run_ids))
         except Exception:
+            if yp.with_name("runs.yaml").exists():
+                raise
             continue
     if rows:
         return rows
@@ -137,7 +125,21 @@ def load_op_score_rows(source_path: str | Path) -> list[dict[str, Any]]:
     raise ValueError(f"No readable OP score files found under {path}")
 
 
-def _load_single_score_file(path: Path) -> list[dict[str, Any]]:
+def _score_parameters(row: dict[str, Any]) -> dict[str, Any]:
+    params = row.get("paramset") or {}
+    if isinstance(params, str):  # CSV
+        params = json.loads(params) or {}
+    train = params.get("training_seed")
+    evaluation = params.get("evaluation_seed")
+    name = str(row.get("paramset_name") or "").strip() or "default"
+    # Compare configurations across seeds, keeping each seed pair for aggregation.
+    for label, seed in (("eval", evaluation), ("train", train)):
+        if seed is not None:
+            name = name.removesuffix(f"_{label}{seed}")
+    return {"paramset_name": name, "seed": train, "evaluation_seed": evaluation}
+
+
+def _load_single_score_file(path: Path, seen_run_ids: set[str] | None = None) -> list[dict[str, Any]]:
     suffix = path.suffix.lower()
     rows: list[dict[str, Any]] = []
 
@@ -151,15 +153,14 @@ def _load_single_score_file(path: Path) -> list[dict[str, Any]]:
                 metric_id = str(row.get("metric_id") or "").strip()
                 if not (ds and mid and metric_id):
                     continue
-                seed_raw = row.get("seed") or row.get("replicate")
                 rows.append(
                     {
                         "dataset_id": ds,
+                        **_score_parameters(row),
                         "normalization_id": norm,
                         "method_id": mid,
                         "metric_id": metric_id,
                         "value": _parse_float_or_nan(row.get("metric_value")),
-                        "seed": str(seed_raw).strip() if seed_raw not in (None, "") else None,
                     }
                 )
         return rows
@@ -178,6 +179,7 @@ def _load_single_score_file(path: Path) -> list[dict[str, Any]]:
             raw = [
                 {
                     "dataset_id": raw["dataset_id"][i],
+                    **{k: raw[k][i] for k in ("paramset_name", "paramset") if k in raw},
                     "normalization_id": raw["normalization_id"][i],
                     "method_id": raw["method_id"][i],
                     "metric_ids": list(raw["metric_ids"][i]),
@@ -186,7 +188,7 @@ def _load_single_score_file(path: Path) -> list[dict[str, Any]]:
                 for i in range(n)
             ]
     elif suffix in {".yaml", ".yml"}:
-        raw = yaml.load(path.read_text(encoding="utf-8"), Loader=_PermissiveSafeLoader)
+        raw = load_score_yaml(path, seen_run_ids)
     elif suffix == ".json":
         raw = json.loads(path.read_text(encoding="utf-8"))
     else:
@@ -201,6 +203,11 @@ def _load_single_score_file(path: Path) -> list[dict[str, Any]]:
     else:
         raise ValueError(f"Unrecognized score structure in {path}")
 
+    return score_rows_from_records(records)
+
+
+def score_rows_from_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    rows = []
     for rec in records:
         if not isinstance(rec, dict):
             continue
@@ -208,16 +215,16 @@ def _load_single_score_file(path: Path) -> list[dict[str, Any]]:
             ds = str(rec.get("dataset_id") or "")
             norm = str(rec.get("normalization_id") or "default")
             mid = str(rec.get("method_id") or "")
-            seed = rec.get("seed") or rec.get("replicate")
+            parameters = _score_parameters(rec)
             for m_id, m_val in zip(rec["metric_ids"], rec["metric_values"]):
                 rows.append(
                     {
                         "dataset_id": ds,
+                        **parameters,
                         "normalization_id": norm,
                         "method_id": mid,
                         "metric_id": str(m_id),
                         "value": _parse_float_or_nan(m_val),
-                        "seed": str(seed) if seed is not None else None,
                     }
                 )
     return rows
@@ -233,16 +240,26 @@ def _lookup_alias(raw_map: dict[str, Any], key: str) -> Any:
     return key
 
 
+def _pooled_sd(groups: list[list[float]]) -> float | None:
+    """Pool within-group variance, excluding differences between group means."""
+    groups = [g for g in groups if len(g) > 1]
+    if not groups:
+        return None
+    return math.sqrt(sum(len(g) * np.var(g) for g in groups) / sum(len(g) - 1 for g in groups))
+
+
 def _aggregate_op_rows(
     rows: list[dict[str, Any]],
     *,
     dataset_aliases: dict[str, str],
     method_aliases: dict[str, str | list[str]],
     metric_aliases: dict[str, str],
-) -> dict[tuple[str, str, str], dict[str, Any]]:
-    buckets: dict[tuple[str, str, str], list[float]] = {}
+    aggregate_scores: bool = False,
+) -> tuple[dict[tuple[str, ...], dict[str, Any]], list[dict[str, Any]]]:
+    buckets = {}
+    repeated = Counter()
     for row in rows:
-        ds = str(_lookup_alias(dataset_aliases, row["dataset_id"]))
+        ds = row["dataset_id"]
         met = str(_lookup_alias(metric_aliases, row["metric_id"]))
         raw_alias = _lookup_alias(method_aliases, row["method_id"])
         if isinstance(raw_alias, (list, tuple, set)):
@@ -250,29 +267,66 @@ def _aggregate_op_rows(
         else:
             target_mids = [str(raw_alias)]
         for mid in target_mids:
-            buckets.setdefault((ds, met, mid), []).append(float(row["value"]))
+            group = (ds, met, mid, row["paramset_name"], row["normalization_id"])
+            pairs = buckets.setdefault(group, {})
+            seeds = (row["seed"], row["evaluation_seed"])
+            value = row["value"] if math.isfinite(row["value"]) else None
+            if seeds in pairs:
+                if pairs[seeds] != value:
+                    raise ValueError(f"Conflicting duplicate score for {group}, seeds={seeds}")
+                if seeds != (None, None):
+                    repeated[group] += 1
+            pairs[seeds] = value
 
-    aggregated: dict[tuple[str, str, str], dict[str, Any]] = {}
-    for key, vals in buckets.items():
-        finite_vals = [v for v in vals if math.isfinite(v)]
-        if not finite_vals:
-            aggregated[key] = {
-                "mean": float("nan"),
-                "sd": None,
-                "n": len(vals),
-                "all_nan": True,
-            }
-        else:
-            arr = np.asarray(finite_vals, dtype=np.float64)
-            mean_v = float(np.mean(arr))
-            sd_v = float(np.std(arr, ddof=1)) if len(arr) >= 2 else None
-            aggregated[key] = {
-                "mean": mean_v,
-                "sd": sd_v,
-                "n": len(finite_vals),
-                "all_nan": False,
-            }
-    return aggregated
+    aggregated, summary = {}, []
+    for group, pairs in buckets.items():
+        ds, met, mid, paramset, norm = group
+        # Average evaluation seeds within each training run, then weight runs equally.
+        by_training = {}
+        for (train, _), value in pairs.items():
+            if value is not None:
+                by_training.setdefault(train, []).append(value)
+        if len(by_training) > 1:
+            by_training.pop(None, None)
+        train_means = [np.mean(values) for values in by_training.values()]
+        mean = float(np.mean(train_means)) if train_means else float("nan")
+        train_sd = float(np.std(train_means, ddof=1)) if len(train_means) >= 2 else None
+        key = (str(_lookup_alias(dataset_aliases, ds)), met, mid, paramset)
+        by_norm = aggregated.setdefault(key, {})
+        if norm in by_norm:
+            raise ValueError(f"Dataset aliases map distinct scores to the same experiment {key}")
+        by_norm[norm] = {
+            "mean": mean, "sd": train_sd, "n": len(train_means),
+            "missing_seed_rows": sum(s is None and v is not None for (s, _), v in pairs.items()),
+            "repeated_seed_rows": repeated[group],
+        }
+        if aggregate_scores:
+            summary.append({
+                "dataset_id": ds, "normalization_id": norm, "method_id": mid, "paramset_name": paramset, "metric_id": met,
+                "mean": mean if train_means else None,
+                "eval_sd": _pooled_sd(list(by_training.values())), "train_sd": train_sd,
+            })
+    return aggregated, summary
+
+
+def group_score_means(
+    rows: list[dict[str, Any]],
+    *,
+    dataset_aliases: dict[str, str] | None = None,
+    method_aliases: dict[str, str | list[str]] | None = None,
+    metric_aliases: dict[str, str] | None = None,
+) -> dict[tuple[str, str, str], dict[tuple[str, str], float]]:
+    """Group seed-averaged method configurations by dataset, normalization and metric."""
+    aggregated, _ = _aggregate_op_rows(
+        rows, dataset_aliases=dataset_aliases or {}, method_aliases=method_aliases or {},
+        metric_aliases=metric_aliases or {},
+    )
+    groups = {}
+    for (ds, metric, method, paramset), by_norm in aggregated.items():
+        for norm, stats in by_norm.items():
+            if math.isfinite(stats["mean"]):
+                groups.setdefault((ds, norm, metric), {})[method, paramset] = stats["mean"]
+    return groups
 
 
 def _pairwise_concordance(
@@ -336,6 +390,7 @@ def evaluate_publication_parity(
     scoped_methods: list[str] | None = None,
     abs_tol_floor: float = 0.05,
     tier: str = "full",
+    aggregate_scores: bool = False,
 ) -> dict[str, Any]:
     """Evaluate OP execution scores against isolated paper reported_results.json."""
     ds_alias = dict(dataset_aliases or {})
@@ -346,14 +401,18 @@ def evaluate_publication_parity(
     scoped_met_set = set(scoped_metrics) if scoped_metrics else None
     scoped_meth_set = set(scoped_methods) if scoped_methods else None
 
-    reported = json.loads(Path(reported_results_path).read_text(encoding="utf-8"))
     op_rows = load_op_score_rows(op_scores_source)
-    op_agg = _aggregate_op_rows(
+    op_agg, score_summary = _aggregate_op_rows(
         op_rows,
         dataset_aliases=ds_alias,
         method_aliases=meth_alias,
         metric_aliases=met_alias,
+        aggregate_scores=aggregate_scores,
     )
+    if aggregate_scores and not Path(reported_results_path).is_file():
+        return {"status": "skipped", "reason": "Missing published results", "score_summary": score_summary}
+
+    reported = json.loads(Path(reported_results_path).read_text(encoding="utf-8"))
 
     observed_datasets = {k[0] for k in op_agg}
     observed_metrics = {k[1] for k in op_agg}
@@ -365,6 +424,7 @@ def evaluate_publication_parity(
     expected_datasets: set[str] = set()
     expected_metrics: set[str] = set()
     expected_all_methods: set[str] = set()
+    expected_experiments = matched_experiments = 0
 
     per_metric_groups: list[dict[str, Any]] = []
     all_tau: list[float] = []
@@ -402,7 +462,7 @@ def evaluate_publication_parity(
         finite_methods: list[str] = []
         finite_op: list[float] = []
         finite_paper: list[float] = []
-        op_finite_map: dict[str, float] = {}
+        scores_by_paramset: dict[str, dict[str, float]] = {}
 
         for entry in entries:
             mid = str(entry["method_id"])
@@ -410,11 +470,21 @@ def evaluate_publication_parity(
             paper_val = _parse_float_or_nan(entry.get("value"))
             paper_sd = entry.get("sd")
             paper_sd_f = float(paper_sd) if paper_sd is not None else None
-            op_stat = op_agg.get((ds_id, met_id, mid))
+            paramset = entry.get("paramset_name") or "default"
+            key = (ds_id, met_id, mid, paramset)
+            by_norm = op_agg.get(key, {})
+            norm = entry.get("normalization_id") or group.get("normalization_id")
+            if not norm and len(by_norm) > 1:
+                raise ValueError(f"Specify normalization_id for ambiguous experiment {key}")
+            op_stat = by_norm.get(norm) if norm else next(iter(by_norm.values()), None)
+            if not parity_subset_methods or mid in parity_subset_methods:
+                expected_experiments += 1
+                matched_experiments += int(op_stat is not None)
 
             if op_stat is None:
                 missing_entries.append(
-                    {"dataset_id": ds_id, "metric_id": met_id, "method_id": mid}
+                    {"dataset_id": ds_id, "split": split_name, "metric_id": met_id,
+                     "method_id": mid, "paramset_name": paramset}
                 )
                 continue
 
@@ -429,6 +499,7 @@ def evaluate_publication_parity(
                 method_comparisons.append(
                     {
                         "method_id": mid,
+                        "paramset_name": paramset,
                         "tier": entry.get("tier"),
                         "paper_value": None,
                         "paper_sd": paper_sd_f,
@@ -451,6 +522,7 @@ def evaluate_publication_parity(
                 method_comparisons.append(
                     {
                         "method_id": mid,
+                        "paramset_name": paramset,
                         "tier": entry.get("tier"),
                         "paper_value": None if paper_is_nan else paper_val,
                         "paper_sd": paper_sd_f,
@@ -490,12 +562,15 @@ def evaluate_publication_parity(
             method_comparisons.append(
                 {
                     "method_id": mid,
+                    "paramset_name": paramset,
                     "tier": entry.get("tier"),
                     "paper_value": round(paper_val, 6),
                     "paper_sd": round(paper_sd_f, 6) if paper_sd_f is not None else None,
                     "op_mean": round(op_mean, 6),
                     "op_sd": round(op_sd, 6) if op_sd is not None else None,
                     "op_n": op_n,
+                    "missing_seed_rows": op_stat["missing_seed_rows"],
+                    "repeated_seed_rows": op_stat["repeated_seed_rows"],
                     "delta": round(delta, 6),
                     "abs_diff": round(abs_diff, 6),
                     "rel_diff": round(rel_diff, 6) if rel_diff is not None else None,
@@ -509,7 +584,7 @@ def evaluate_publication_parity(
             finite_methods.append(mid)
             finite_op.append(op_mean)
             finite_paper.append(paper_val)
-            op_finite_map[mid] = op_mean
+            scores_by_paramset.setdefault(paramset, {})[mid] = op_mean
 
         # Rank metrics
         tau_val: float | None = None
@@ -530,14 +605,18 @@ def evaluate_publication_parity(
             best_paper_val = max(finite_paper) if maximize else min(finite_paper)
             best_op_val = max(finite_op) if maximize else min(finite_op)
             paper_top = {
-                m for m, v in zip(finite_methods, finite_paper) if abs(v - best_paper_val) <= 1e-12
+                i for i, v in enumerate(finite_paper) if abs(v - best_paper_val) <= 1e-12
             }
             op_top = {
-                m for m, v in zip(finite_methods, finite_op) if abs(v - best_op_val) <= 1e-12
+                i for i, v in enumerate(finite_op) if abs(v - best_op_val) <= 1e-12
             }
             top1_match = bool(paper_top & op_top)
 
-        tier_mono = _compute_tier_monotonicity(op_finite_map, method_tiers, maximize)
+        tier_checks = {
+            name: _compute_tier_monotonicity(scores, method_tiers, maximize)
+            for name, scores in scores_by_paramset.items()
+        }
+        checked = [passed for passed in tier_checks.values() if passed is not None]
 
         # Scale-invariant dimensionless ratio & uniform scale-shift diagnostics
         # Dimensionless ratio parity applies ONLY to unbounded error metrics (maximize: False)
@@ -599,8 +678,7 @@ def evaluate_publication_parity(
             all_concordance.append(concordance)
         if top1_match is not None:
             all_top1.append(1.0 if top1_match else 0.0)
-        if tier_mono is not None:
-            all_tier_mono.append(1.0 if tier_mono else 0.0)
+        all_tier_mono.extend(checked)
 
         group_pass_rate = (
             sum(1 for c in method_comparisons if c["within_tolerance"]) / len(method_comparisons)
@@ -633,7 +711,8 @@ def evaluate_publication_parity(
                 "spearman_rho": rho_val,
                 "pairwise_concordance": round(concordance, 6) if concordance is not None else None,
                 "top1_match": top1_match,
-                "tier_monotonicity": tier_mono,
+                "tier_monotonicity": all(checked) if checked else None,
+                "tier_monotonicity_by_paramset": tier_checks,
                 "value_tolerance_pass_rate": round(group_pass_rate, 4),
                 "affine_r2": affine_r2,
                 "scale_factor_mean": round(scale_mean, 6) if scale_mean is not None else None,
@@ -692,7 +771,7 @@ def evaluate_publication_parity(
     value_component = (
         float(np.mean(group_value_scores)) if group_value_scores else val_pass_rate
     )
-    coverage_component = (ds_cov + met_cov + parity_meth_cov) / 3.0
+    coverage_component = matched_experiments / expected_experiments if expected_experiments else 0.0
     parity_tier = str(tier or "full").strip().lower()
     rank_included = parity_tier != "smoke"
     if rank_included:
@@ -719,12 +798,16 @@ def evaluate_publication_parity(
             "mean_ratio_abs_error": (
                 round(mean_ratio_err, 4) if mean_ratio_err is not None else None
             ),
+            "experiment_coverage": round(coverage_component, 4),
+            "matched_experiments": matched_experiments,
+            "expected_experiments": expected_experiments,
             "dataset_coverage": round(ds_cov, 4),
             "metric_coverage": round(met_cov, 4),
             "parity_method_coverage": round(parity_meth_cov, 4),
             "full_method_coverage": round(full_meth_cov, 4),
             "parity_score": round(max(0.0, min(1.0, parity_score)), 4),
         },
+        **({"score_summary": score_summary} if aggregate_scores else {}),
         "groups": per_metric_groups,
         "missing_entries": missing_entries,
     }

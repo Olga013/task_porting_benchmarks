@@ -1,9 +1,10 @@
 """Token usage by session and in total for the selected run.
 
-Sums message.usage over assistant messages, deduplicated by message id.
+Includes each session's subagents and counts each assistant message ID once.
 usage: python3 usage_from_transcript.py [project transcript dir]
 By default, read all sessions in the project selected by run.sh.
 """
+import fileinput
 import json
 import os
 import sys
@@ -26,9 +27,12 @@ if not root.is_dir():
 totals = Counter()
 print("| session | start | end | API calls | input | cache write | cache read | output | model |")
 print("|---|---|---|---|---|---|---|---|---|")
-for f in sorted(root.glob("*.jsonl"), key=lambda p: p.stat().st_mtime):
+sessions = {f.stem: [f] for f in sorted(root.glob("*.jsonl"), key=lambda p: p.stat().st_mtime)}
+for f in root.glob("*/subagents/**/*.jsonl"):
+  sessions.setdefault(f.relative_to(root).parts[0], []).append(f)
+for session, files in sessions.items():
   seen, tot, times, models = set(), dict(i=0, cw=0, cr=0, o=0), [], set()
-  for line in f.open():
+  for line in fileinput.FileInput(files):
     try:
       e = json.loads(line)
     except json.JSONDecodeError:
@@ -50,7 +54,8 @@ for f in sorted(root.glob("*.jsonl"), key=lambda p: p.stat().st_mtime):
   totals.update(tot)
   totals["calls"] += len(seen)
   fmt = lambda t: datetime.fromisoformat(t.replace("Z", "+00:00")).strftime("%Y-%m-%d %H:%M")
-  print(f"| {f.stem[:8]} | {fmt(min(times))} | {fmt(max(times))} | {len(seen)} | {tot['i']:,} | "
+  start, end = (fmt(min(times)), fmt(max(times))) if times else ("", "")
+  print(f"| {session[:8]} | {start} | {end} | {len(seen)} | {tot['i']:,} | "
         f"{tot['cw']:,} | {tot['cr']:,} | {tot['o']:,} | {', '.join(sorted(models))} |")
 
 if totals:

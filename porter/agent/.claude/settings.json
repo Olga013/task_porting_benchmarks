@@ -16,14 +16,13 @@
     ],
     "deny": [
       "Edit(//**/porter/agent/inputs/**)",
-      "Edit(//**/porter/agent/.claude/skills/**)",
-      "Edit(//**/porter/agent/.claude/hooks/**)"
+      "Edit(//**/porter/agent/.claude/**)"
     ]
   },
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Read|Grep|Glob|Bash",
+        "matcher": "^(Read|Write|Edit|NotebookEdit|Grep|Glob|Bash)$",
         "hooks": [
           {
             "type": "command",

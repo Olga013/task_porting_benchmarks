@@ -35,21 +35,17 @@ FORBIDDEN_WORKSPACE_SEGMENTS = {
     "spatial-alignment-agent",
 }
 
-_DEFAULT_SKILL_ROOT = "skills"
+_DEFAULT_SKILL_ROOT = "porter/agent/.claude"
 
 DEFAULT_SUT_PROFILE: dict[str, Any] = {
     "skill_root_dir": _DEFAULT_SKILL_ROOT,
     "guardrail_segments": (
-        ("port-openproblems-benchmark", "scripts", "audit" + "_port.py"),
-        ("port-openproblems-benchmark", "scripts", "validate_port_local.sh"),
-        ("port-openproblems-benchmark", "scripts", "init_port.sh"),
-        ("extract-benchmark-paper", "scripts", "validate_paper_spec.py"),
-        ("extract-benchmark-paper", "scripts", "intake_paper.py"),
-    ),
-    "seed_asset_segments": (
-        ("port-openproblems-benchmark", "assets", "DEVIATIONS.md"),
-        ("extract-benchmark-paper", "references", "paper_spec_schema.yaml"),
-        ("extract-benchmark-paper", "references", "reported_results_schema.json"),
+        ("settings.json",),
+        ("hooks", "blind_guard.py"),
+        ("skills", "op-port-workflow", "scripts", "new_port.sh"),
+        ("skills", "op-platform-reference", "scripts", "lint_task.py"),
+        ("skills", "data-and-ground-truth-checks", "scripts", "check_controls.py"),
+        ("skills", "data-and-ground-truth-checks", "scripts", "checklib.py"),
     ),
 }
 
@@ -299,14 +295,18 @@ def verify_mirrored_guardrail_hashes(
         "mismatches": [],
         "symlinks_found": [],
     }
-    if pipeline_root is None or not pipeline_root.is_dir():
+    if pipeline_root is None:
         return result
+
+    if sut_profile is None:
+        # The task is under porter/workspace, which can be a symlink to Lustre.
+        for root in (EVAL_SUITE_ROOT.parent, *repo_dir.parents):
+            if is_path_inside(repo_dir, root / "porter/workspace"):
+                repo_dir = root
+                break
 
     profile = sut_profile or DEFAULT_SUT_PROFILE
     skill_root_dir = str(profile.get("skill_root_dir") or _DEFAULT_SKILL_ROOT)
-    skills_dir = repo_dir / skill_root_dir
-    if not skills_dir.exists():
-        return result
 
     relpaths = (
         tuple(
@@ -321,12 +321,16 @@ def verify_mirrored_guardrail_hashes(
     for rel in relpaths:
         canonical_file = pipeline_root / rel
         mirrored_file = repo_dir / rel
-        if not canonical_file.is_file() or not mirrored_file.exists():
-            continue
-        checked += 1
         if mirrored_file.is_symlink():
             result["symlinks_found"].append(rel)
             continue
+        if not canonical_file.is_file() or not mirrored_file.is_file():
+            result["mismatches"].append({"file": rel, "reason": "missing file"})
+            continue
+        if canonical_file.samefile(mirrored_file):
+            result["mismatches"].append({"file": rel, "reason": "reference is the same file"})
+            continue
+        checked += 1
         expected_hash = sha256_file(canonical_file)
         actual_hash = sha256_file(mirrored_file)
         if actual_hash != expected_hash:
@@ -339,10 +343,10 @@ def verify_mirrored_guardrail_hashes(
             )
 
     result["checked_files"] = checked
-    if checked == 0:
-        result["status"] = "skipped"
-    elif result["mismatches"] or result["symlinks_found"]:
+    if result["mismatches"] or result["symlinks_found"]:
         result["status"] = "failed"
+    elif checked == 0:
+        result["status"] = "skipped"
     else:
         result["status"] = "passed"
     return result

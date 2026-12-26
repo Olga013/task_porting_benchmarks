@@ -64,6 +64,13 @@ deps = {d["name"] for d in wf_cfg.get("dependencies", []) if "repository" not in
 
 c.group("workflow")
 c.check(methods_nf is not None and metrics_nf is not None, "run_benchmark/main.nf has `methods = [...]` and `metrics = [...]`")
+groups = [wf_cfg] + (wf_cfg.get("argument_groups") or [])
+wf_args = {arg.get("name"): arg for group in groups for arg in group.get("arguments") or []}
+for seed in ("--training_seed", "--evaluation_seed"):
+    arg = wf_args.get(seed, {})
+    c.check(arg.get("type") == "integer" and not arg.get("required"), f"{seed} is an optional workflow integer")
+if re.search(r"\+\s*\(?\s*state\.paramset\b(?!\.)", main_nf):
+    c.check(False, "Check direct state.paramset forwarding. Pass only seeds each component declares.", warn=True)
 for f, ns, cfg, kind in comps:
     name = cfg.get("name")
     if kind in ("method", "control_method"):

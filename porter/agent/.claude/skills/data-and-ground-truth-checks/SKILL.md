@@ -62,7 +62,7 @@ The ground truth (GT) is where a port most often goes silently wrong. "Is the GT
 
 ## 5. Control separation after a run (`scripts/check_controls.py <repo> <results_dir>`)
 Reads `score_uns.yaml` of a finished run; control type from the control's summary
-("positive"/"negative"), direction from `info.metrics[].maximize`. Per dataset × metric:
+("positive"/"negative"), direction from `info.metrics[].maximize`. Per dataset × normalization × split × metric:
 - FAIL: a control is null while methods have values; positive not better than every negative.
 - WARN: relative gap < 0.1; all values null (metric not applicable to that dataset).
 - Info: methods outside the control range.

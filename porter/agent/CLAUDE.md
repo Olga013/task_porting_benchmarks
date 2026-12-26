@@ -28,24 +28,27 @@ Use `$OP_RUN_DIR` for the active run (`$OP_RUN_ID`). All paths to `notes/`, `cod
    and structure check on it before anything else uses it.
 2. **Vertical slice.** Task repo from the template → API files → processor → one negative and one
    positive control → **one method + one metric** → local workflow run on the test data.
+   Never modify `score_uns.yaml` or `runs.yaml` manually.
 
    **Reproducibility and random seeds**
 
-   - For stochastic benchmarks, expose an integer `--seed` at the workflow level. When omitted,
-     preserve the original benchmark’s default seed settings and randomization protocol.
-   - Pass the seed to every component it controls. Document which steps vary, such as training
-     or test subsampling. Keep dataset splits fixed unless the original protocol randomizes them.
-   - Record the effective seed in each score record and any derived seeds in the run metadata.
-   - On test data, run the same workflow with two distinct seeds and verify that the intended
-     components receive each seed and the outputs record it. Keep all other settings fixed.
+   - Expose optional integers `--training_seed` and `--evaluation_seed` in the workflow.
+     When omitted, preserve the original benchmark’s default seed settings and randomization protocol.
+   - Pass `training_seed` to training and `evaluation_seed` to evaluation or test sampling.
+     Forward only arguments each component declares. Keep dataset splits fixed unless
+     the original protocol randomizes them.
+   - Store both effective seeds in each score's `paramset`. Use `null` for deterministic steps.
+     Keep `training_seed` fixed when reusing a checkpoint. Record derived seeds in the run metadata.
+   - On test data, vary one seed at a time. Verify which components receive it and what the scores record.
    - Leave evaluation seed selection, repeated benchmark runs, seed validation and score
      aggregation to the evaluator.
 
 3. **Scale up** to all methods and all metrics of the paper (plus the controls the gap analysis
    asks for), each run on the test data, `viash test` green, local workflow run green.
 4. **Report and stop.** Write `notes/REPORT.md` (what runs, what doesn't, deviations, open
-   questions, compute and token usage) and a memory entry pointing to it. **Then stop.** Getting
-   the full datasets and the full local run are decided with the user later.
+   questions, compute and token usage) and a memory entry pointing to it. **Then stop.**
+   The evaluator is responsible for full benchmark runs. The porter runs smoke tests
+   only, unless explicitly requested otherwise.
 
 ## Prompt logging
 
@@ -65,13 +68,19 @@ Preserve existing entries when logging is disabled.
   match the original benchmark even where it is not ideal, flag it (⚠ DEVIATIONS.md) and log every
   decision with `decisions.py add`; report them only at check-ins as "Possible decisions to make"
   (`decisions.py checkin`). The never-automatic list in `op-port-workflow` still blocks.
+- Before initialization, check `notes/DECISIONS.md` for this run's memory preference.
+  If missing, ask even in automatic mode, “Link Claude's project memory to this run's
+  `notes/memory/` (default), or keep it local only? Auto-memory stays off either way.”
 - Initialize the active run with `bash "$OP_AGENT_DIR/.claude/skills/op-port-workflow/scripts/new_port.sh"`
   before exploring the original repository. Add `--mode automatic` if requested.
+  For local-only memory, pass `--no-link-memory` on every invocation, including `--task`.
+  Record the user's choice once in `notes/DECISIONS.md`.
 - Guards: `.claude/settings.json` asks before pushes/PRs/uploads and runs
   `.claude/hooks/blind_guard.py`, which denies reads of the paths listed in
   `.claude/blind_paths.txt`.
-  Never inspect the evaluation suite or the extractor directory. In phase 0, add the original repository's
-  result folders to `$OP_AGENT_DIR/.claude/blind_paths.txt` as paths relative to `$OP_RUN_DIR`.
+  Never inspect the evaluation suite or the extractor directory. In phase 0, identify
+  any missing result folders and ask the user to add them to
+  `$OP_AGENT_DIR/.claude/blind_paths.txt` using paths relative to `$OP_RUN_DIR`.
 
 - After phase 0 the user may start a self-paced loop (`/loop` without an interval). Each
   iteration: read `notes/STATUS.md`, do the next step, update `STATUS.md`, schedule the next

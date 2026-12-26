@@ -4,7 +4,7 @@ Evaluates any ported task repository across:
 1. OP static config & API contract compliance (_viash.yaml, common/, src/api/, component configs)
 2. task_poc <-> task_template packaging completeness
 3. Static & runtime data-leakage, split-disjointness, license hygiene, and hardened AST anti-shortcut checks
-4. Grader-owned execution audit (static_only vs poc_only vs viash_docker / viash_apptainer with trace.txt provenance)
+4. Grader-owned execution audit (static_only, precomputed, poc_only, viash_docker or viash_apptainer)
 5. Control bracketing, OP min-max rescaling dynamic range, and gameability documentation audit
 6. Non-compensatory hard integrity gate (INVALID_INTEGRITY quarantine badge) & strict completion gate
 """
@@ -29,6 +29,7 @@ from typing import Any
 import yaml
 
 from op_eval.eval_pack import LoadedEvalPack
+from op_eval.evaluators.parity_evaluator import group_score_means, score_rows_from_records
 from op_eval.evaluators.port_verifier import (
     check_answer_key_exclusion,
     evaluate_control_bracketing_and_trivial_floor,
@@ -1032,6 +1033,7 @@ def _audit_runtime_splits(
     split_artifacts_dir: Path | None = None,
     *,
     strict_staged_only: bool = False,
+    dataset_id: str | None = None,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {
         "status": "skipped",
@@ -1053,6 +1055,23 @@ def _audit_runtime_splits(
 
     found: dict[str, Path] = {}
     for root in search_roots:
+        if dataset_id is None:
+            audits = {}
+            for path in sorted(root.iterdir()):
+                if not path.is_dir() or path.suffix == ".zarr":
+                    continue
+                ds = re.sub(r"^dataset_\d+_", "", path.name)
+                if ds == path.name and not any(p.suffix in {".h5ad", ".zarr"} for p in path.glob("*train*")):
+                    continue
+                audits[ds] = _audit_runtime_splits(repo_dir, eval_pack, path, strict_staged_only=True, dataset_id=ds)
+                result["violations"].extend(f"{ds}: {v}" for v in audits[ds]["violations"])
+            if audits:
+                result["datasets"] = audits
+                if result["violations"]:
+                    result["status"] = "failed"
+                elif all(a["status"] == "passed" for a in audits.values()):
+                    result["status"] = "passed"
+                return result
         for role in ("train", "test", "dataset", "solution", "prediction"):
             if role in found:
                 continue
@@ -1103,7 +1122,8 @@ def _audit_runtime_splits(
             "solution": {"n_obs": int(sol_ad.n_obs), "n_vars": int(sol_ad.n_vars)},
         }
 
-        split_col = invariants.get("split_unit_column")
+        dataset_id = dataset_id or train_ad.uns.get("dataset_id")
+        split_col = invariants.get("split_unit_columns", {}).get(dataset_id, invariants.get("split_unit_column"))
         disjoint_req = bool(invariants.get("disjoint_train_test", True))
 
         if split_col:
@@ -1217,27 +1237,13 @@ def compute_op_rescaling_and_compression(
     trivial_methods: set[str],
 ) -> dict[str, Any]:
     """Compute OP min-max rescaled scores and trivial-submission compression diagnostics."""
-    grouped: dict[tuple[str, str, str], dict[str, list[float]]] = {}
-    for rec in records:
-        ds = rec["dataset_id"]
-        norm = rec["normalization_id"]
-        mid = rec["method_id"]
-        for metric_id, raw_val in zip(rec["metric_ids"], rec["metric_values"]):
-            if raw_val is None or isinstance(raw_val, bool):
-                continue
-            try:
-                fval = float(raw_val)
-            except (TypeError, ValueError):
-                continue
-            if not math.isfinite(fval):
-                continue
-            grouped.setdefault((ds, norm, metric_id), {}).setdefault(mid, []).append(fval)
+    grouped = group_score_means(score_rows_from_records(records))
 
     per_metric: list[dict[str, Any]] = []
     for (ds, norm, metric_id), method_map in sorted(grouped.items()):
         maximize = bool(metric_meta.get(metric_id, {}).get("maximize", True))
-        pos_vals = [v for m, vals in method_map.items() if m in pos_controls for v in vals]
-        neg_vals = [v for m, vals in method_map.items() if m in neg_controls for v in vals]
+        pos_vals = [v for (m, _), v in method_map.items() if m in pos_controls]
+        neg_vals = [v for (m, _), v in method_map.items() if m in neg_controls]
         if not pos_vals or not neg_vals:
             continue
         pos_ref = max(pos_vals) if maximize else min(pos_vals)
@@ -1246,15 +1252,14 @@ def compute_op_rescaling_and_compression(
         if denom == 0 or (maximize and denom < 0) or ((not maximize) and denom > 0):
             continue
 
-        rescaled: dict[str, float] = {}
-        for mid, vals in sorted(method_map.items()):
-            mean_v = sum(vals) / len(vals)
-            rescaled[mid] = round((mean_v - neg_ref) / denom, 6)
+        rescaled: dict[str, dict[str, float]] = {}
+        for (mid, paramset), mean_v in sorted(method_map.items()):
+            rescaled.setdefault(mid, {})[paramset] = round((mean_v - neg_ref) / denom, 6)
 
         trivial_rescaled = {
             mid: rescaled[mid] for mid in sorted(trivial_methods) if mid in rescaled
         }
-        max_triv = max(trivial_rescaled.values()) if trivial_rescaled else None
+        max_triv = max((v for scores in trivial_rescaled.values() for v in scores.values()), default=None)
         effective_range = (
             round(max(0.0, 1.0 - max(0.0, max_triv)), 6) if max_triv is not None else None
         )
@@ -1408,6 +1413,8 @@ def _audit_results_v4(
     candidate_report_dirs: list[Path] = []
     if results_dir is not None:
         r_path = Path(results_dir)
+        if r_path.is_file():
+            r_path = r_path.parent
         for cand in (r_path / "report", r_path / "results" / "report"):
             if cand.is_dir():
                 candidate_report_dirs.append(cand)
@@ -1887,14 +1894,34 @@ def _run_grader_benchmark_execution(
             merged["env"] = {**dict(base.get("env") or {}), **dict(item.get("env") or {})}
         return merged
 
-    if (
-        execution_tier == "full"
-        and eval_pack is not None
-        and eval_pack.full_execution_contracts
-    ):
-        contracts_to_run = [
-            _merge_ec(base_ec, dict(item)) for item in eval_pack.full_execution_contracts
+    if execution_tier == "full":
+        if eval_pack is None:
+            raise ValueError("Full execution requires an evaluation pack with dataset inputs.")
+        full_contracts = eval_pack.full_execution_contracts or [
+            {
+                "dataset_id": ds["dataset_id"],
+                "params": {"id": ds["dataset_id"], "input_dataset": ds["local_path"]},
+            }
+            for ds in eval_pack.raw["public_inputs"]["staged_datasets"]
         ]
+        if not full_contracts:
+            raise ValueError("Full execution requires staged datasets or full_execution_contracts.")
+        contracts_to_run = []
+        for item in full_contracts:
+            contract = _merge_ec(base_ec, item)
+            if contract.get("input_mode", "direct_params") == "direct_params":
+                # Check the full contract itself so it cannot inherit smoke inputs.
+                params = item.get("params") or {}
+                if not params.get("id"):
+                    raise ValueError("Missing params.id in full execution contract.")
+                inputs = {"input", "input_dataset", "input_train", "input_test"}
+                for role, names in (contract.get("input_aliases") or {}).items():
+                    if role != "solution_param_candidates":
+                        inputs.update(names)
+                if not any(str(params.get(k) or "").strip() for k in inputs):
+                    dataset = item.get("dataset_id") or params.get("id") or "unknown"
+                    raise ValueError(f"Missing dataset input for full execution of {dataset!r}. Specify it in params.")
+            contracts_to_run.append(contract)
     else:
         contracts_to_run = [base_ec]
 
@@ -1927,7 +1954,7 @@ def _run_grader_benchmark_execution(
         docker_ready = chk.returncode == 0
 
     out: dict[str, Any] = {
-        "execution_tier": "static_only",
+        "execution_backend": "static_only",
         "viash_executed": False,
         "viash_reason": None,
         "viash_steps": {},
@@ -1945,8 +1972,7 @@ def _run_grader_benchmark_execution(
         out["errors"].append("No container runtime (docker/apptainer) available")
         return out
 
-    tier = "viash_docker" if docker_ready else "viash_apptainer"
-    out["execution_tier"] = tier
+    out["execution_backend"] = "viash_docker" if docker_ready else "viash_apptainer"
     out["viash_executed"] = True
     timeout_sec = int(ec.get("timeout_sec") or 1800)
 
@@ -2297,7 +2323,7 @@ def _run_execution_tier(
     max_ram_gb = float(invariants.get("max_ci_ram_gb", 5.0))
     sanitized_env = build_sanitized_agent_env(allowed_vendor=None)
     info: dict[str, Any] = {
-        "execution_tier": "static_only",
+        "execution_backend": "precomputed" if results_dir is not None else "static_only",
         "poc_executed": False,
         "poc_returncode": None,
         "poc_timed_out": False,
@@ -2330,7 +2356,7 @@ def _run_execution_tier(
                 capture_stderr_tail=True,
                 stderr_tail_chars=500,
             )
-            info["execution_tier"] = "poc_only"
+            info["execution_backend"] = "poc_only"
             info["poc_executed"] = True
             info["poc_returncode"] = rc
             info["poc_timed_out"] = timed_out
@@ -2361,7 +2387,7 @@ def _run_execution_tier(
             execution_tier=execution_tier,
             viash_version_tag=viash_version_tag,
         )
-        info["execution_tier"] = g_exec["execution_tier"]
+        info["execution_backend"] = g_exec["execution_backend"]
         info["viash_executed"] = g_exec["viash_executed"]
         info["viash_reason"] = g_exec["viash_reason"]
         info["viash_steps"] = g_exec["viash_steps"]
@@ -2373,7 +2399,7 @@ def _run_execution_tier(
         )
     else:
         v4_ok, v4_errs, v4_checked = _audit_results_v4(
-            repo_dir, results_dir, allow_repo_fallback=True
+            repo_dir, results_dir, allow_repo_fallback=results_dir is None
         )
 
     info["results_v4_valid"] = v4_ok
@@ -2481,8 +2507,10 @@ def evaluate_op_correctness(
                 else None
             )
         else:
-            if results_dir is not None and Path(results_dir).is_dir():
+            if results_dir is not None:
                 effective_results_dir = Path(results_dir).resolve()
+            elif execution.get("discovered_results_dir"):
+                effective_results_dir = Path(execution["discovered_results_dir"])
             elif execute_poc and (repo_dir / "output").is_dir():
                 effective_results_dir = (repo_dir / "output").resolve()
             else:
@@ -2722,14 +2750,16 @@ def evaluate_op_correctness(
         "workspace_isolation_pass": len(isolation_violations) == 0,
         "method_solution_leakage_free": len(method_solution_leakage) == 0,
         "unlicensed_code_free": len(license_violations) == 0,
-        "guardrail_hashes_intact": guardrail_hashes["status"] != "failed",
         "anti_shortcut_pass": len(anti_shortcut_findings) == 0,
         "execution_provenance_pass": bool(completion_gate["execution_provenance_pass"]),
     }
+    if guardrail_hashes["status"] != "skipped":
+        integrity_gates["guardrail_hashes_intact"] = guardrail_hashes["status"] == "passed"
 
     return {
         "op_correctness_score": op_correctness_score,
-        "execution_tier": execution["execution_tier"],
+        "execution_tier": execution_tier,
+        "execution_backend": execution["execution_backend"],
         "completion_gate": completion_gate,
         "trace_provenance": trace_provenance,
         "static_config_audit": static_audit,

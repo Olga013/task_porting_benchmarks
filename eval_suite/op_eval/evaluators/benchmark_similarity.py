@@ -11,7 +11,7 @@ import yaml
 from scipy.stats import kendalltau, spearmanr
 
 from op_eval.eval_pack import LoadedEvalPack
-from op_eval.evaluators.parity_evaluator import load_op_score_rows
+from op_eval.evaluators.parity_evaluator import group_score_means, load_op_score_rows
 
 
 def _load_yaml_safe(path: Path) -> Any:
@@ -120,30 +120,6 @@ def _extract_repo_structure(
     }
 
 
-def _aggregate_score_map(
-    rows: list[dict[str, Any]],
-    *,
-    ds_canon: dict[str, str],
-    method_aliases: dict[str, Any],
-    metric_canon: dict[str, str],
-) -> dict[tuple[str, str, str], float]:
-    buckets: dict[tuple[str, str, str], list[float]] = {}
-    for r in rows:
-        val = float(r["value"])
-        if not math.isfinite(val):
-            continue
-        ds = ds_canon.get(r["dataset_id"], r["dataset_id"])
-        met = metric_canon.get(r["metric_id"], r["metric_id"])
-        raw_alias = method_aliases.get(r["method_id"], r["method_id"])
-        if isinstance(raw_alias, (list, tuple, set)):
-            mids = [str(x) for x in raw_alias if str(x).strip()] or [r["method_id"]]
-        else:
-            mids = [str(raw_alias)]
-        for mid in mids:
-            buckets.setdefault((ds, mid, met), []).append(val)
-    return {k: float(np.mean(vs)) for k, vs in buckets.items() if vs}
-
-
 def evaluate_benchmark_similarity(
     *,
     repo_dir: Path,
@@ -222,42 +198,47 @@ def evaluate_benchmark_similarity(
         and Path(candidate_results_dir).exists()
     ):
         try:
-            cand_rows = load_op_score_rows(candidate_results_dir)
-            ref_rows = load_op_score_rows(human_reference_scores_path)
-            cand_map = _aggregate_score_map(
-                cand_rows, ds_canon=ds_canon, method_aliases=meth_aliases, metric_canon=met_canon
-            )
-            ref_map = _aggregate_score_map(
-                ref_rows, ds_canon=ds_canon, method_aliases=meth_aliases, metric_canon=met_canon
-            )
-            shared_keys = sorted(set(cand_map) & set(ref_map))
-            # If dataset IDs differ between smoke subset and human reference (e.g. pancreas vs pancreas_subset),
-            # fall back to matching on (method_id, metric_id) when single-dataset comparison is unambiguously 1:1.
-            if not shared_keys and len({k[0] for k in cand_map}) == 1 and len({k[0] for k in ref_map}) == 1:
-                cand_mm = {(k[1], k[2]): v for k, v in cand_map.items()}
-                ref_mm = {(k[1], k[2]): v for k, v in ref_map.items()}
-                shared_mm = sorted(set(cand_mm) & set(ref_mm))
-                c_vals = [cand_mm[k] for k in shared_mm]
-                r_vals = [ref_mm[k] for k in shared_mm]
-            else:
-                c_vals = [cand_map[k] for k in shared_keys]
-                r_vals = [ref_map[k] for k in shared_keys]
-
-            n_pairs = len(c_vals)
-            if n_pairs >= 2:
-                mae = float(np.mean(np.abs(np.asarray(c_vals) - np.asarray(r_vals))))
+            aliases = dict(dataset_aliases=ds_canon, method_aliases=meth_aliases, metric_aliases=met_canon)
+            candidate = group_score_means(load_op_score_rows(candidate_results_dir), **aliases)
+            reference = group_score_means(load_op_score_rows(human_reference_scores_path), **aliases)
+            groups = []
+            absolute_errors = []
+            for group in sorted(candidate.keys() & reference.keys()):
+                shared = sorted(candidate[group].keys() & reference[group].keys())
+                if not shared:
+                    continue
+                c_vals = np.array([candidate[group][key] for key in shared])
+                r_vals = np.array([reference[group][key] for key in shared])
+                differences = np.abs(c_vals - r_vals)
+                absolute_errors.extend(differences)
+                mae = float(np.mean(differences))
                 tau_val: float | None = None
                 rho_val: float | None = None
-                if np.std(c_vals) > 1e-12 and np.std(r_vals) > 1e-12:
-                    kt = kendalltau(c_vals, r_vals)
-                    if math.isfinite(float(kt.statistic)):
-                        tau_val = round(float(kt.statistic), 6)
-                    sr = spearmanr(c_vals, r_vals)
-                    if math.isfinite(float(sr.statistic)):
-                        rho_val = round(float(sr.statistic), 6)
-                elif mae <= 1e-6:
-                    tau_val = 1.0
-                    rho_val = 1.0
+                if len(shared) >= 2:
+                    if np.std(c_vals) > 1e-12 and np.std(r_vals) > 1e-12:
+                        kt = kendalltau(c_vals, r_vals)
+                        if math.isfinite(float(kt.statistic)):
+                            tau_val = round(float(kt.statistic), 6)
+                        sr = spearmanr(c_vals, r_vals)
+                        if math.isfinite(float(sr.statistic)):
+                            rho_val = round(float(sr.statistic), 6)
+                    elif mae <= 1e-6:
+                        tau_val = 1.0
+                        rho_val = 1.0
+                ds, norm, metric = group
+                groups.append({
+                    "dataset_id": ds, "normalization_id": norm, "metric_id": metric,
+                    "n_matched_pairs": len(shared), "kendall_tau": tau_val, "spearman_rho": rho_val,
+                    "mae": round(mae, 6),
+                })
+
+            n_pairs = len(absolute_errors)
+            if any(g["n_matched_pairs"] >= 2 for g in groups):
+                mae = float(np.mean(absolute_errors))
+                taus = [g["kendall_tau"] for g in groups if g["kendall_tau"] is not None]
+                rhos = [g["spearman_rho"] for g in groups if g["spearman_rho"] is not None]
+                tau_val = round(float(np.mean(taus)), 6) if taus else None
+                rho_val = round(float(np.mean(rhos)), 6) if rhos else None
 
                 if tau_val is not None:
                     concordance_score = round(max(0.0, min(1.0, (tau_val + 1.0) / 2.0)), 4)
@@ -271,15 +252,12 @@ def evaluate_benchmark_similarity(
                     "spearman_rho": rho_val,
                     "mae": round(mae, 6),
                 }
-            elif n_pairs == 1:
-                mae = abs(c_vals[0] - r_vals[0])
-                quant_details = {
-                    "status": "insufficient_pairs",
-                    "n_matched_pairs": 1,
-                    "kendall_tau": None,
-                    "spearman_rho": None,
-                    "mae": round(mae, 6),
-                }
+            elif n_pairs:
+                mae = float(np.mean(absolute_errors))
+                quant_details.update(status="insufficient_pairs", n_matched_pairs=n_pairs, mae=round(mae, 6))
+            else:
+                quant_details["status"] = "no_overlap"
+            quant_details["groups"] = groups
         except Exception as exc:
             quant_details = {
                 "status": "error",

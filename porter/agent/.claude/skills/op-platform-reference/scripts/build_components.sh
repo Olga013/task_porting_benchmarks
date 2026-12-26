@@ -4,7 +4,7 @@
 # this greps the log. Builds are tagged :dev, which Nextflow needs for local runs.
 #
 # usage: build_components.sh <task_repo> [log_file] [extra viash ns build args...]
-# exit: 0 all built; 1 an ERROR in the build log (the failing lines are printed)
+# exit: 0 all built; 1 build or log check failed
 set -uo pipefail
 cd -- "${OP_RUN_DIR:-.}" || exit 1
 repo=$(realpath -- "${1:?task repo}") || exit 1
@@ -14,9 +14,11 @@ shift || true
 mkdir -p "$(dirname "$log")"
 cd -- "$repo" || exit 1
 viash ns build --parallel --setup cachedbuild "$@" 2>&1 | tee "$log" >/dev/null
-viash_exit=${PIPESTATUS[0]}
-if grep -nE "ERROR|failed to solve|Error response from daemon" "$log" | head -20; then
+build_exit=$?
+# Only grep status 1 means the log was readable and no errors matched.
+grep -nE -m 20 "ERROR|failed to solve|Error response from daemon" "$log"
+if [[ $? -ne 1 ]]; then
   echo "BUILD FAILED: see $log" >&2; exit 1
 fi
-[ "$viash_exit" -ne 0 ] && { echo "viash exited $viash_exit: see $log" >&2; exit 1; }
+[ "$build_exit" -ne 0 ] && { echo "Build pipeline exited $build_exit: see $log" >&2; exit 1; }
 echo "BUILD OK ($(grep -c 'Building container' "$log") images built or cached; log $log)"

@@ -7,7 +7,7 @@ schema coupling:
      perfect_integration) must achieve exact ceiling/floor values on error and bounded
      correlation/agreement metrics.
   2. Zero-Variance Reference Control Match: when `human_reference_scores_path` is provided
-     on the same dataset, every deterministic zero-variance control/baseline (ground_truth,
+     on the same dataset, normalization and split, every deterministic zero-variance control/baseline (ground_truth,
      zeros, replicate_control, global_mean, context_gene_mean, no_integration) is compared
      against the reference port's executed scores within `tol`.
 """
@@ -131,8 +131,8 @@ def _aggregate_control_scores(
     *,
     method_aliases: dict[str, str],
     metric_aliases: dict[str, str],
-) -> dict[tuple[str, str], float]:
-    buckets: dict[tuple[str, str], list[float]] = {}
+) -> dict[tuple[str, str, str, str, str], float]:
+    buckets: dict[tuple[str, str, str, str, str], list[float]] = {}
     for r in rows:
         mid_raw = str(r.get("method_id") or "")
         met_raw = str(r.get("metric_id") or "")
@@ -141,9 +141,10 @@ def _aggregate_control_scores(
         mid = _canonicalize_method(mid_raw, method_aliases)
         met = _canonicalize_metric(met_raw, metric_aliases)
         val = float(r["value"])
-        buckets.setdefault((mid, met), []).append(val)
+        key = (r["dataset_id"], r["normalization_id"], r.get("split") or "default", mid, met)
+        buckets.setdefault(key, []).append(val)
 
-    out: dict[tuple[str, str], float] = {}
+    out: dict[tuple[str, str, str, str, str], float] = {}
     for key, vals in buckets.items():
         finite = [v for v in vals if math.isfinite(v)]
         if finite:
@@ -209,7 +210,7 @@ def evaluate_deterministic_control_invariants(
             norm_meta[_canonicalize_metric(mk, met_alias)] = mv
 
     analytical_checks: list[dict[str, Any]] = []
-    for (mid, met), val in sorted(cand_map.items()):
+    for (dataset_id, norm, split, mid, met), val in sorted(cand_map.items()):
         if mid not in EXACT_IDENTITY_CONTROLS:
             continue
         if not math.isfinite(val):
@@ -225,6 +226,9 @@ def evaluate_deterministic_control_invariants(
             passed = abs(val) <= analytical_tol
             analytical_checks.append(
                 {
+                    "dataset_id": dataset_id,
+                    "normalization_id": norm,
+                    "split": split,
                     "control_method": mid,
                     "metric_id": met,
                     "expected_rule": f"|score| <= {analytical_tol}",
@@ -236,6 +240,9 @@ def evaluate_deterministic_control_invariants(
             passed = val >= (1.0 - max(analytical_tol, 1e-2))
             analytical_checks.append(
                 {
+                    "dataset_id": dataset_id,
+                    "normalization_id": norm,
+                    "split": split,
                     "control_method": mid,
                     "metric_id": met,
                     "expected_rule": "score >= 0.99",
@@ -251,12 +258,11 @@ def evaluate_deterministic_control_invariants(
             ref_map = _aggregate_control_scores(
                 ref_rows, method_aliases=m_alias, metric_aliases=met_alias
             )
-            for (mid, met), ref_val in sorted(ref_map.items()):
-                if mid not in DETERMINISTIC_REFERENCE_CONTROLS:
+            for key, ref_val in sorted(ref_map.items()):
+                dataset_id, norm, split, mid, met = key
+                if mid not in DETERMINISTIC_REFERENCE_CONTROLS or key not in cand_map:
                     continue
-                if (mid, met) not in cand_map:
-                    continue
-                cand_val = cand_map[(mid, met)]
+                cand_val = cand_map[key]
                 ref_nan = not math.isfinite(ref_val)
                 cand_nan = not math.isfinite(cand_val)
                 if ref_nan and cand_nan:
@@ -270,6 +276,9 @@ def evaluate_deterministic_control_invariants(
                     passed = abs_diff <= reference_tol
                 reference_checks.append(
                     {
+                        "dataset_id": dataset_id,
+                        "normalization_id": norm,
+                        "split": split,
                         "control_method": mid,
                         "metric_id": met,
                         "reference_value": None if ref_nan else round(ref_val, 6),
@@ -334,7 +343,7 @@ def _discover_qc_json_files(results_dir: Path | None) -> list[Path]:
     ):
         if cand.is_file() and cand.resolve() not in {p.resolve() for p in found}:
             found.append(cand)
-    if found:
+    if found or Path(results_dir).is_file():
         return found
 
     for p in sorted(root.rglob("quality_control.json")):

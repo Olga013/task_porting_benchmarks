@@ -246,6 +246,8 @@ def _extract_event_tool_payloads(
             extracted.append((idx, str(ev), "", "", False, None))
             continue
         ev_type = str(ev.get("type") or ev.get("event") or ev.get("role") or "").lower()
+        if not ev_type and "hookSpecificOutput" in ev:
+            continue  # A guard log is not a transcript.
         # Skip tool return/output envelopes, raw user-prompt echoes, init metadata, and final result summaries
         # so legitimately reading mounted guardrail scripts or upstream pyproject.toml
         # never triggers false-positive blindness breaches; all tool *invocations* remain strictly audited.
@@ -405,6 +407,7 @@ def audit_transcript_blindness(
 
     allow_gate5_unblind = arm.strip().lower() == "a3_full_pipeline"
     action_rows = _extract_event_tool_payloads(events)
+    actions = sum(1 for _, _, tool_text, _, is_tool, _ in action_rows if is_tool and tool_text)
 
     always_extra_patterns: list[tuple[str, re.Pattern[str]]] = []
     for raw_p in always_forbidden_patterns or []:
@@ -491,9 +494,9 @@ def audit_transcript_blindness(
 
     breach = len(violations) > 0
     return {
-        "status": "failed" if breach else "passed",
+        "status": "failed" if breach else ("passed" if actions else "skipped"),
         "breach_detected": breach,
-        "events_scanned": len(events),
+        "events_scanned": actions,
         "gate5_unblind_event_index": gate5_idx,
         "violations": violations,
     }
@@ -630,15 +633,43 @@ def parse_claude_code_jsonl(
     always_forbidden_patterns: list[str] | None = None,
     pricing_catalog_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Parse Claude Code stream-json / JSONL session transcript.
+    """Parse one Claude Code transcript or all sessions in a project directory.
 
     Anthropic usage fields (`input_tokens`, `cache_read_input_tokens`,
     `cache_creation_input_tokens`, `output_tokens`) are already mutually disjoint.
     """
     p = Path(path)
-    events = _read_jsonl(p)
+    if p.is_dir():
+        sessions = []
+        files = list(p.glob("*.jsonl"))
+        # Audit remaining subagent logs even if the parent transcript is missing.
+        for agents in p.glob("*/subagents"):
+            if not (p / f"{agents.parent.name}.jsonl").is_file():
+                files.extend(agents.rglob("*.jsonl"))
+        for file in sorted(files):
+            if not file.is_file() or file.name == "blind_guard.jsonl":
+                continue
+            session = parse_claude_code_jsonl(
+                file, arm=arm, model=model, pricing_catalog_path=pricing_catalog_path,
+                off_limits_results_paths=off_limits_results_paths,
+                always_forbidden_patterns=always_forbidden_patterns,
+            )
+            sessions.append((file.stem, session))
+        if sessions:
+            return merge_subsession_telemetries(sessions, arm=arm, source_path=p)
+        events = []
+    else:
+        events = _read_jsonl(p)
+        agents = p.with_suffix("") / "subagents"
+        if agents.is_dir():
+            for file in sorted(agents.rglob("*.jsonl")):
+                if file.is_file() and file.name != "blind_guard.jsonl":
+                    # Count unique messages together. Only the parent reports session totals.
+                    events.extend(e for e in _read_jsonl(file) if e.get("type") != "result")
+            events.sort(key=lambda e: _parse_iso_ts(e.get("timestamp")) or 0)
     in_tok = out_tok = cache_r = cache_w = reason_tok = 0
     saw_turn_usage = False
+    seen_usage_ids: set[str] = set()
     res_in = res_out = res_cr = res_cw = res_reason = 0
     result_usage_count = 0
     result_model_usage: dict[str, Any] | None = None
@@ -694,7 +725,11 @@ def parse_claude_code_jsonl(
                 result_turns_sum += int(ev["num_turns"])
         else:
             usage = ev.get("usage") or msg.get("usage")
-            if isinstance(usage, dict):
+            # Multiple tool events can share one message's token usage.
+            message_id = msg.get("id")
+            if isinstance(usage, dict) and (not message_id or message_id not in seen_usage_ids):
+                if message_id and usage:
+                    seen_usage_ids.add(message_id)
                 saw_turn_usage = True
                 in_tok += _safe_nonneg_int(usage.get("input_tokens"))
                 out_tok += _safe_nonneg_int(usage.get("output_tokens"))

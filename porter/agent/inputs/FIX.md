@@ -14,7 +14,7 @@ Apply them only to [LuCA](#luca).
 - Select hyperparameters by model, split and latent size from the
   [LuCA settings](luca/optimal_settings.md).
 - For AE, mlAE, olAE, scVI, nlscVI and mlscVI, keep `dataset.epoch = 0` so
-  the loader repeats the same seed-42 chunk and minibatch order every epoch.
+  the loader repeats the same chunk and minibatch order every epoch for a given training seed.
   Keep partial batches. The trainer’s epoch counter still advances normally.
 - For scVI, nlscVI and mlscVI, set `trainer.min_epochs=10` explicitly
   (`--min_epochs 10` in Viash) to override the default of 30. Keep
@@ -232,5 +232,5 @@ within each repeat.
 
 Set `test_fraction=0.05` and `train_fraction=0` to override the upstream defaults
 of 100% test and 10% train. Record the sampling unit, condition IDs and seed.
-Use the same sample across methods within each split and seed. Average scores
-equally over conditions, then across seeds. Reuse the trained models.
+For now, use one evaluation seed per run and document this deviation from the paper.
+Use the same sample across methods within each split. Average scores equally over conditions.

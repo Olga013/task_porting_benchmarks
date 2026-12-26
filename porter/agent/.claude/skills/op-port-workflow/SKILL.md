@@ -16,13 +16,14 @@ start at `$OP_RUN_DIR`. Pass absolute paths for files under `$OP_AGENT_DIR/input
 
 | Script | Does | Read its output |
 |---|---|---|
-| `$OP_AGENT_DIR/.claude/skills/op-port-workflow/scripts/new_port.sh [--mode automatic] [--task task_x]` | `notes/`, `notes/MODE`, `notes/memory/`, `$OP_AGENT_DIR/.claude/blind_paths.txt`; with `--task`: template copy, `git init`, `common/` submodule, `DEVIATIONS.md` skeleton | Preserves existing files |
+| `$OP_AGENT_DIR/.claude/skills/op-port-workflow/scripts/new_port.sh [--mode automatic] [--task task_x] [--no-link-memory]` | `notes/`, `notes/MODE`, `notes/memory/`, `$OP_AGENT_DIR/.claude/blind_paths.txt`; with `--task`: template copy, `git init`, `common/` submodule, `DEVIATIONS.md` skeleton | Preserves existing files |
 | `$OP_AGENT_DIR/.claude/skills/op-port-workflow/scripts/decisions.py mode\|add\|checkin\|resolve` | decision log, mode switch, check-in list | `checkin` prints the markdown to paste into the check-in |
 | `$OP_AGENT_DIR/.claude/skills/op-port-workflow/scripts/usage_from_transcript.py` | token usage across all sessions in this run | one row per session and a run total | |
 | `$OP_AGENT_DIR/.claude/skills/op-platform-reference/scripts/check_machine.sh [repo] [--gpu]` | local Docker machine checklist | report only FAIL lines |
 | `$OP_AGENT_DIR/.claude/skills/op-platform-reference/scripts/lint_task.py <repo>` | config rules (workflow lists, variants, labels, normalization filter, …) | FAIL = will break or silently skip; WARN = check by hand |
 | `$OP_AGENT_DIR/.claude/skills/op-platform-reference/scripts/build_components.sh <repo>` | local Docker image builds | exit code; log path printed |
 | `$OP_AGENT_DIR/.claude/skills/data-and-ground-truth-checks/scripts/check_controls.py <repo> <results_dir>` | control separation per dataset × metric | FAIL = metric/control broken; WARN = small gap or metric not applicable |
+| `$OP_AGENT_DIR/.claude/skills/data-and-ground-truth-checks/scripts/check_scores_and_runs.py <results_dir> ...` | pass all split directories together to compare scores with runs and check unique run IDs | FAIL on discrepancies, SKIP directories without `runs.yaml` |
 | `$OP_AGENT_DIR/.claude/hooks/blind_guard.py` (PreToolUse hook) | denies reads of result paths in `$OP_AGENT_DIR/.claude/blind_paths.txt` | a denied call says why; narrow the path, never work around it |
 If a script is missing or fails for reasons unrelated to the port, follow the rule text by hand.
 
@@ -45,6 +46,7 @@ with "automatic mode" (or `new_port.sh --mode automatic`). Default: interactive.
   outward-facing actions (push, PR, issue, org repo, registry/LaminDB upload); logins, accounts,
   licence or terms acceptance, contacting authors; reading results; deleting anything outside
   the project; compute beyond the test data (full datasets, multi-day training).
+  Ask once per run about the memory symlink as described in `CLAUDE.md`.
   Ask for the [cluster build location](../op-platform-reference/references/cluster-podman.md) if unspecified.
   Ask before changing an unsupported builder or location.
 - **Check-in** (when the user returns, the loop ends, a phase ends, or at phase 4): run
@@ -72,8 +74,8 @@ notes/
 - Load `op-platform-reference`; choose local Docker or cluster execution before checks and builds.
 - Load `paper-intake`; interactive: ask all questions in **one** round; automatic: answer them
   with the automatic defaults there. Record everything in `DECISIONS.md` (`decisions.py add`).
-- Fill `$OP_AGENT_DIR/.claude/blind_paths.txt` with the original repo's result/figure/source-data folders right
-  after cloning it (the hook only blocks what is listed).
+- After cloning, ask the user to add missing result, figure or source-data folders
+  to `$OP_AGENT_DIR/.claude/blind_paths.txt` relative to `$OP_RUN_DIR`.
 - Read code first, paper second: exact behaviour comes from the original code at a pinned commit
   (workflow files + scripts), cross-checked with the paper's Methods. Write `SPEC.md` with a
   *discrepancies* section (parameter grids, formulas, subsets, missing inputs, leaks).

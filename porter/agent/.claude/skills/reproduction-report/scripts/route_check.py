@@ -5,7 +5,7 @@ new resource labels, resumed run) but components and data did not: scores should
 except for stochastic components without a fixed seed.
 
 usage: python -I route_check.py --run <publish dir> --baseline <publish dir> [--baseline ...] --out route_check.csv
-Reads <dir>/results/score_uns.yaml; one output row per dataset x method x paramset x metric with
+Reads <dir>/results/score_uns.yaml. Each dataset, normalization, method, paramset, metric and seed pair has
 status equal / equal (both null) / differs / null on one side / missing in run / missing in baseline.
 """
 import argparse
@@ -20,8 +20,16 @@ def load(runs):
   out = {}
   for run in runs:
     for e in yaml.safe_load(open(os.path.join(run, "results", "score_uns.yaml"))) or []:
-      for mid, v in zip(e["metric_ids"], e["metric_values"]):
-        out[(e["dataset_id"], e["method_id"], e.get("paramset_name") or "default", mid)] = v
+      params = e.get("paramset") or {}
+      training_seed = params.get("training_seed")
+      evaluation_seed = params.get("evaluation_seed")
+      seeds = tuple("" if s is None else str(s) for s in (training_seed, evaluation_seed))
+      for mid, v in zip(e["metric_ids"], e["metric_values"], strict=True):
+        key = (e["dataset_id"], e.get("normalization_id") or "default", e["method_id"],
+               e.get("paramset_name") or "default", mid, *seeds)
+        if key in out and out[key] != v:
+          raise ValueError(f"Conflicting duplicate score for {key}: {out[key]} vs {v}")
+        out[key] = v
   return out
 
 
@@ -47,7 +55,8 @@ def main():
       s = status(old[key], new[key])
     else:
       s = "missing in run" if key in old else "missing in baseline"
-    rows.append(dict(zip(["dataset_id", "method_id", "paramset", "metric_id"], key),
+    rows.append(dict(zip(["dataset_id", "normalization_id", "method_id", "paramset", "metric_id",
+                          "training_seed", "evaluation_seed"], key),
                      baseline=old.get(key), run=new.get(key), status=s))
   df = pd.DataFrame(rows)
   df.to_csv(a.out, index=False)

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""PreToolUse hook: blind-to-results rule (CLAUDE.md). Denies Read / Grep / Glob / Bash calls
-that would read result paths of the original code repo, listed in .claude/blind_paths.txt
-(directory prefixes ending in '/', or globs; relative to OP_RUN_DIR).
+"""PreToolUse hook for file access, searches and shell commands.
+.claude/blind_paths.txt accepts run-relative directories ending in '/' and globs, one per line.
+Denials for a valid run are appended to OP_RUN_DIR/notes/blind_guard.jsonl.
 
 Best effort, not a sandbox: it checks paths named in the call and recursive searches rooted
 above a blinded folder. Subagents run the same hooks. Fallback = the rule in CLAUDE.md.
@@ -13,14 +13,35 @@ import os
 import re
 import shlex
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
+
+log_path = None  # Only log after validating the run and reading the hook input.
 
 
 def deny(why):
-    print(json.dumps({"hookSpecificOutput": {
+    response = {"hookSpecificOutput": {
         "hookEventName": "PreToolUse", "permissionDecision": "deny",
         "permissionDecisionReason": f"Blind-to-results rule (CLAUDE.md, .claude/blind_paths.txt): {why}. "
-                                    "Read code and methods only; narrow the path or exclude the result folders."}}))
+                                    "Read code and methods only. Narrow the path to a source directory."}}
+    if log_path is not None:
+        event = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "run_id": run_id,
+            "session_id": data.get("session_id"),
+            "tool_use_id": data.get("tool_use_id"),
+            "tool_name": tool,
+            **response,
+        }
+        try:
+            if log_path.parent.is_symlink() or log_path.is_symlink():
+                raise OSError("refusing to log through a symlink")
+            log_path.parent.mkdir(exist_ok=True)
+            with log_path.open("a", encoding="utf-8") as log:
+                log.write(json.dumps(event) + "\n")
+        except OSError as exc:
+            print(f"Cannot log blind guard denial: {exc}", file=sys.stderr)
+    print(json.dumps(response))
     sys.exit(0)
 
 
@@ -52,14 +73,23 @@ except Exception:
     sys.exit(0)
 tool, inp = data.get("tool_name", ""), data.get("tool_input") or {}
 cwd = Path(data.get("cwd") or agent_dir)
+log_path = run_dir / "notes" / "blind_guard.jsonl"
 
 
 def is_other_run(path):
     return path.is_relative_to(workspace) and not path.is_relative_to(run_dir)
 
 
-def rel(path):
+def rel(path, recursive=False):
     path = (cwd / os.path.expanduser(os.path.expandvars(path))).resolve()
+    if tool in ("Write", "Edit", "NotebookEdit") and (
+        path.is_relative_to(agent_dir / ".claude") or path.is_relative_to(agent_dir / "inputs")
+    ):
+        deny("agent settings, rules and inputs are read-only")
+    if recursive and any(root.is_relative_to(path) for root in (
+        agent_dir.parent / "workspace", workspace, eval_suite, extractor, extractor_workspace
+    )):
+        deny("recursive search covers restricted directories")
     if is_other_run(path):
         deny("access outside the active run")
     if path.is_relative_to(eval_suite):
@@ -77,20 +107,20 @@ def blinded(r):
     return any(fnmatch.fnmatch(r, g) or fnmatch.fnmatch(r, g.replace("**/", "")) for g in globs)
 
 
-def search_hits_blinded(r, file_glob=None):
-    """A recursive search rooted at r (run-relative dir) would read blinded files."""
+def search_hits_blinded(path, file_glob=None):
+    """Check the directory before the first wildcard in a search path."""
+    path = os.path.expandvars(path)
+    prefix = re.split(r"[*?\[{]", path, 1)[0]
+    if prefix != path:
+        path = os.path.dirname(prefix) or "."
+    r = rel(path, recursive=True)
     if r is None:
         return False
     if blinded(r):
         return True
     base = "" if r == "." else r + "/"
-    for p in prefixes:
-        if (p + "/").startswith(base):
-            if file_glob is None:
-                return True
-            for _, _, files in os.walk(os.path.join(run_dir, p)):
-                if any(fnmatch.fnmatch(f, file_glob) for f in files):
-                    return True
+    if any((p + "/").startswith(base) for p in prefixes):
+        return True
     for g in globs:
         gbase = g.split("**")[0].rstrip("/")
         if not ((gbase + "/").startswith(base) or r.startswith(gbase)):
@@ -105,20 +135,19 @@ def search_hits_blinded(r, file_glob=None):
     return False
 
 
-if tool == "Read":
-    r = rel(inp.get("file_path", ""))
+if tool in ("Read", "Write", "Edit", "NotebookEdit"):
+    r = rel(inp.get("notebook_path") or inp.get("file_path", ""))
     if blinded(r):
         deny(f"{r} is a result path")
 elif tool in ("Grep", "Glob"):
-    r = rel(inp.get("path") or ".")
+    path = inp.get("path") or "."
     g = inp.get("glob") or (f"*.{inp['type']}" if inp.get("type") else None)
     if tool == "Glob":
-        # listing names is fine; only a Glob that names a blinded file pattern is denied
-        pat = inp.get("pattern", "")
-        if blinded(rel(os.path.join(inp.get("path") or ".", pat.replace("**/", "")))):
-            deny(f"glob {pat} targets result files")
-    elif search_hits_blinded(r, g):
-        deny(f"search rooted at {r} would read result folders")
+        path = os.path.join(path, inp.get("pattern", ""))
+        if blinded(rel(path.replace("**/", ""))):
+            deny("glob targets result files")
+    if search_hits_blinded(path, g):
+        deny("search covers restricted result paths")
 elif tool == "Bash":
     cmd = inp.get("command", "")
     try:
@@ -129,11 +158,8 @@ elif tool == "Bash":
     for t in paths:
         if blinded(rel(t)):
             deny(f"command names result path {t}")
-    recursive = re.search(r"\b(grep|egrep|zgrep)\b[^|;&]*\s-[a-zA-Z]*[rR]|\brg\b|\bag\b", cmd)
-    excluded = re.search(r"--exclude-dir|--glob\s+['\"]?!|-g\s+['\"]?!", cmd)
-    if recursive and not excluded:
-        for t in (paths or ["."]):
-            r = rel(t)
-            if r is not None and os.path.isdir(os.path.join(run_dir, r)) and search_hits_blinded(r):
-                deny(f"recursive search over {r} would read result folders")
+    recursive = re.search(r"\b(grep|egrep|zgrep|ls)\b[^|;&]*\s(-[a-zA-Z]*[rR]|--recursive)"
+                          r"|\b(rg|ag|find|fd|tree)\b|\*\*/", cmd)
+    if recursive and any(search_hits_blinded(t) for t in paths or ["."]):
+        deny("recursive search covers restricted result paths")
 sys.exit(0)

@@ -60,6 +60,9 @@ containing time + mem + cpu.
   filter keeps only `log_cp10k`: change it if the task uses another normalization.
 - `info.variants` = named paramsets; **viash drops empty variants** (`name: {}`): give each ≥ 1
   explicit argument. No `.` in paramset names.
+- Declare `--training_seed` and `--evaluation_seed` as optional workflow integers.
+  In `fromState`, select only arguments the component declares. Forwarding the entire
+  `state.paramset` can send evaluation seeds to training or controls.
 - **Add every method/metric by hand** to `methods = [...]` / `metrics = [...]` in
   `src/workflows/run_benchmark/main.nf` AND to that workflow's `dependencies:`.
 - A method that legitimately needs extra data the others must not see (e.g. it used held-out

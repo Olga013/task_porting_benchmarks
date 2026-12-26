@@ -462,6 +462,59 @@ def _extract_control_roles(method_configs: Any) -> tuple[set[str], set[str]]:
     return auto_pos, auto_neg
 
 
+def load_score_yaml(path: Path, seen_run_ids: set[str] | None = None) -> Any:
+    """Check scores against the metric runs and their parents when runs.yaml is present."""
+    raw = _load_yaml(path)
+    runs_path = path.with_name("runs.yaml")
+    if path.name != "score_uns.yaml" or not runs_path.exists():
+        return raw
+
+    runs = _load_yaml(runs_path) or []
+    by_id = {r["run_id"]: r for r in runs}
+    if not all(by_id) or len(by_id) != len(runs):
+        raise ValueError(f"Missing or duplicate run_id in {runs_path}")
+    if seen_run_ids is not None:
+        duplicates = seen_run_ids.intersection(by_id)
+        if duplicates:
+            raise ValueError(f"Duplicate run_id {min(duplicates)} across results directories in {runs_path}")
+        seen_run_ids.update(by_id)
+
+    def by_metric(rows):
+        result = {}
+        for row in rows:
+            ids, values = row["metric_ids"], row["metric_values"]
+            if not ids or len(ids) != len(values):
+                raise ValueError(f"Invalid metric IDs or values in {path.parent}")
+            for metric, value in zip(ids, values):
+                key = (row["dataset_id"], row.get("normalization_id"), row["method_id"],
+                       row.get("paramset_name"), metric)
+                if key in result:
+                    raise ValueError(f"Duplicate metric {key} in {path.parent}")
+                result[key] = (row, value)
+        return result
+
+    scores = by_metric(raw.get("score_uns", [raw]) if isinstance(raw, dict) else raw)
+    metrics = by_metric(r for r in runs if r["step"] == "metric" and r["status"] == "succeeded")
+    if scores.keys() != metrics.keys():
+        raise ValueError(f"Unmatched metrics in {runs_path}: {scores.keys() ^ metrics.keys()}")
+    for key, (score, value) in scores.items():
+        run, expected = metrics[key]
+        parent = by_id.get(run.get("parent_run_id"))
+        if not parent or parent["step"] != "method" or parent.get("status") != "succeeded" or any(
+            parent.get(k) != run.get(k) for k in ("dataset_id", "method_id", "paramset_name")
+        ):
+            raise ValueError(f"Invalid parent_run_id for {run['run_id']} in {runs_path}")
+        parent_seed = (parent.get("paramset") or {}).get("training_seed")
+        metric_seed = (run.get("paramset") or {}).get("training_seed")
+        if parent_seed is not None and metric_seed is not None and parent_seed != metric_seed:
+            raise ValueError(f"training_seed mismatch for {run['run_id']}: method {parent_seed}, metric {metric_seed}")
+        if score.get("metric_run_id", run["run_id"]) != run["run_id"]:
+            raise ValueError(f"metric_run_id mismatch for {key} in {runs_path}")
+        if value != expected or score.get("paramset") != run.get("paramset"):
+            raise ValueError(f"Score or parameter mismatch for {key} in {runs_path}")
+    return raw
+
+
 def _normalize_score_records(raw: Any, source: str) -> list[dict[str, Any]]:
     if raw is None:
         raise ValueError(f"Empty score payload in {source}")
@@ -506,7 +559,10 @@ def _normalize_score_records(raw: Any, source: str) -> list[dict[str, Any]]:
             {
                 "dataset_id": str(rec["dataset_id"]).strip(),
                 "normalization_id": str(rec["normalization_id"]).strip(),
+                "split": rec.get("split"),
                 "method_id": str(rec["method_id"]).strip(),
+                "paramset_name": rec.get("paramset_name"),
+                "paramset": rec.get("paramset"),
                 "metric_ids": norm_m_ids,
                 "metric_values": list(m_vals),
             }
@@ -550,7 +606,9 @@ def _load_h5ad_scores(
                 {
                     "dataset_id": score_payload["dataset_id"][i],
                     "normalization_id": score_payload["normalization_id"][i],
+                    "split": score_payload["split"][i] if "split" in score_payload else None,
                     "method_id": score_payload["method_id"][i],
+                    **{k: score_payload[k][i] for k in ("paramset_name", "paramset") if k in score_payload},
                     "metric_ids": list(score_payload["metric_ids"][i]),
                     "metric_values": list(score_payload["metric_values"][i]),
                 }
@@ -588,7 +646,10 @@ def _load_csv_scores(csv_path: Path) -> list[dict[str, Any]]:
                 {
                     "dataset_id": str(row["dataset_id"]).strip(),
                     "normalization_id": str(row["normalization_id"]).strip(),
+                    "split": row.get("split"),
                     "method_id": str(row["method_id"]).strip(),
+                    "paramset_name": row.get("paramset_name"),
+                    "paramset": row.get("paramset"),
                     "metric_ids": [str(row["metric_id"]).strip()],
                     "metric_values": [raw_val],
                 }
@@ -684,6 +745,9 @@ def _extract_paper_spec_metric_metadata(
 
 
 def _collect_config_candidates(results_dir: Path, filename: str) -> list[Path]:
+    if results_dir.is_file():
+        sibling = results_dir.with_name(filename)
+        return [sibling] if sibling.is_file() else []
     candidates = [
         results_dir / filename,
         results_dir / "results" / filename,
@@ -702,7 +766,7 @@ def load_verified_score_records(
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], tuple[set[str], set[str]]]:
     """Load & validate score records, metric metadata, and auto-detected controls.
 
-    Discovery precedence:
+    An explicit score file takes precedence. For directories, use this order:
       1. `<results_dir>/score_uns.yaml`
       2. `<results_dir>/results/score_uns.yaml`
       3. `<results_dir>/score.json`
@@ -714,8 +778,8 @@ def load_verified_score_records(
       9. `<results_dir>/score.h5ad` or `sorted(results_dir.rglob("*.h5ad"))`
     """
     results_dir = Path(results_dir)
-    if not results_dir.is_dir():
-        raise ValueError(f"Results directory does not exist: {results_dir}")
+    if not results_dir.exists():
+        raise ValueError(f"Results path does not exist: {results_dir}")
 
     paper_spec_meta = _extract_paper_spec_metric_metadata(paper_spec_path)
 
@@ -751,16 +815,34 @@ def load_verified_score_records(
     explicit_metric_meta: dict[str, dict[str, Any]] = {**fb_meta, **cfg_metric_meta}
     metric_meta: dict[str, dict[str, Any]] = {**paper_spec_meta, **explicit_metric_meta}
 
+    # An explicit file bypasses directory discovery.
+    if results_dir.is_file():
+        suffix = results_dir.suffix.lower()
+        if suffix == ".csv":
+            return _load_csv_scores(results_dir), metric_meta, auto_controls
+        if suffix == ".h5ad":
+            records, h5_meta, h5_ctrl = _load_h5ad_scores(results_dir)
+            return records, {**paper_spec_meta, **h5_meta, **explicit_metric_meta}, (
+                auto_controls[0] | h5_ctrl[0], auto_controls[1] | h5_ctrl[1]
+            )
+        if suffix == ".json":
+            raw = json.loads(results_dir.read_text(encoding="utf-8"))
+        elif suffix in {".yaml", ".yml"}:
+            raw = load_score_yaml(results_dir)
+        else:
+            raise ValueError(f"Unsupported score file: {results_dir}")
+        return _normalize_score_records(raw, str(results_dir)), metric_meta, auto_controls
+
     # 1. <results_dir>/score_uns.yaml
     direct_score_uns = results_dir / "score_uns.yaml"
     if direct_score_uns.is_file():
-        records = _normalize_score_records(_load_yaml(direct_score_uns), str(direct_score_uns))
+        records = _normalize_score_records(load_score_yaml(direct_score_uns), str(direct_score_uns))
         return records, metric_meta, auto_controls
 
     # 2. <results_dir>/results/score_uns.yaml
     nested_score_uns = results_dir / "results" / "score_uns.yaml"
     if nested_score_uns.is_file():
-        records = _normalize_score_records(_load_yaml(nested_score_uns), str(nested_score_uns))
+        records = _normalize_score_records(load_score_yaml(nested_score_uns), str(nested_score_uns))
         return records, metric_meta, auto_controls
 
     # 3. <results_dir>/score.json
@@ -784,8 +866,9 @@ def load_verified_score_records(
     recursive_score_uns = sorted(results_dir.rglob("score_uns.yaml"))
     if recursive_score_uns:
         all_yaml_records: list[dict[str, Any]] = []
+        seen_run_ids: set[str] = set()
         for yp in recursive_score_uns:
-            all_yaml_records.extend(_normalize_score_records(_load_yaml(yp), str(yp)))
+            all_yaml_records.extend(_normalize_score_records(load_score_yaml(yp, seen_run_ids), str(yp)))
         if all_yaml_records:
             return all_yaml_records, metric_meta, auto_controls
 
@@ -930,6 +1013,7 @@ def evaluate_control_bracketing_and_trivial_floor(
 
     cli_pos = list(positive_controls) if positive_controls is not None else None
     cli_neg = list(negative_controls) if negative_controls is not None else None
+    required_controls = set(cli_pos or []) | set(cli_neg or [])
 
     if cli_pos is not None:
         neg_override = set(cli_neg or [])
@@ -946,13 +1030,15 @@ def evaluate_control_bracketing_and_trivial_floor(
     trivial_ids = set(trivial_methods or [])
     allowed_undefined_pairs = _parse_undefined_score_specs(allowed_undefined_scores)
 
-    grouped: dict[tuple[str, str, str], list[tuple[str, Any]]] = {}
+    grouped: dict[tuple[str, str, str, str], list[tuple[str, Any]]] = {}
     for rec in records:
         ds = rec["dataset_id"]
         norm = rec["normalization_id"]
+        split = rec.get("split")
+        split = "default" if split is None else str(split).strip() or "default"
         mid = rec["method_id"]
         for metric_id, val in zip(rec["metric_ids"], rec["metric_values"]):
-            grouped.setdefault((ds, norm, metric_id), []).append((mid, val))
+            grouped.setdefault((ds, norm, split, metric_id), []).append((mid, val))
 
     bracketing_failures: list[dict[str, Any]] = []
     bracketing_expected_undefined: list[dict[str, Any]] = []
@@ -961,8 +1047,7 @@ def evaluate_control_bracketing_and_trivial_floor(
     gameable_metrics: list[str] = []
     trivial_checked = 0
 
-    for (ds, norm, metric_id) in sorted(grouped.keys()):
-        entries = grouped[(ds, norm, metric_id)]
+    for (ds, norm, split, metric_id), entries in sorted(grouped.items()):
         maximize = bool(metric_meta.get(metric_id, {}).get("maximize", True))
 
         pos_scores: list[tuple[str, float]] = []
@@ -983,6 +1068,7 @@ def evaluate_control_bracketing_and_trivial_floor(
                     undef_entry = {
                         "dataset_id": ds,
                         "normalization_id": norm,
+                        "split": split,
                         "metric_id": metric_id,
                         "method_id": mid,
                         "reason": "declared_mathematically_undefined",
@@ -1002,6 +1088,7 @@ def evaluate_control_bracketing_and_trivial_floor(
                         {
                             "dataset_id": ds,
                             "normalization_id": norm,
+                            "split": split,
                             "metric_id": metric_id,
                             "method_id": mid,
                             "reason": "non_finite_score",
@@ -1016,6 +1103,7 @@ def evaluate_control_bracketing_and_trivial_floor(
                         {
                             "dataset_id": ds,
                             "normalization_id": norm,
+                            "split": split,
                             "metric_id": metric_id,
                             "method_id": mid,
                             "reason": "non_finite_trivial_score",
@@ -1035,17 +1123,20 @@ def evaluate_control_bracketing_and_trivial_floor(
                 if mid in trivial_ids:
                     trivial_scores.append((mid, fval))
 
-        if not pos_scores or not neg_scores:
+        missing_controls = required_controls - {mid for mid, _ in entries}
+        if missing_controls or not pos_scores or not neg_scores:
             bracketing_failures.append(
                 {
                     "dataset_id": ds,
                     "normalization_id": norm,
+                    "split": split,
                     "metric_id": metric_id,
                     "reason": (
                         "non_finite_control_scores"
                         if has_non_finite_control
                         else "missing_positive_or_negative_control"
                     ),
+                    "missing_controls": sorted(missing_controls),
                     "positive_found": [m for m, _ in pos_scores],
                     "negative_found": [m for m, _ in neg_scores],
                 }
@@ -1056,6 +1147,7 @@ def evaluate_control_bracketing_and_trivial_floor(
                     {
                         "dataset_id": ds,
                         "normalization_id": norm,
+                        "split": split,
                         "metric_id": metric_id,
                         "method_id": mid,
                         "score": fval,
@@ -1084,6 +1176,7 @@ def evaluate_control_bracketing_and_trivial_floor(
                 {
                     "dataset_id": ds,
                     "normalization_id": norm,
+                    "split": split,
                     "metric_id": metric_id,
                     "maximize": maximize,
                     "pos_score": pos_val,
@@ -1105,6 +1198,7 @@ def evaluate_control_bracketing_and_trivial_floor(
                         {
                             "dataset_id": ds,
                             "normalization_id": norm,
+                            "split": split,
                             "metric_id": metric_id,
                             "method_id": mid,
                             "maximize": maximize,
@@ -1122,6 +1216,7 @@ def evaluate_control_bracketing_and_trivial_floor(
                     {
                         "dataset_id": ds,
                         "normalization_id": norm,
+                        "split": split,
                         "metric_id": metric_id,
                         "method_id": mid,
                         "score": fval,
@@ -1147,6 +1242,7 @@ def evaluate_control_bracketing_and_trivial_floor(
                     {
                         "dataset_id": ds,
                         "normalization_id": norm,
+                        "split": split,
                         "metric_id": metric_id,
                         "method_id": mid,
                         "maximize": maximize,

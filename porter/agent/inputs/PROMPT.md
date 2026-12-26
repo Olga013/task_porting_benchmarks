@@ -7,6 +7,33 @@ Paper: https://www.biorxiv.org/content/10.64898/2026.06.15.731445v1
 For PBMC-10M, start with [foundation-model reconstruction](#22-pbmc).
 Preserve completed LuCA runs.
 
+Run stage 1 (smoke tests). Leave stages 2 and 3 to the evaluator unless requested.
+
+Run one Nextflow workflow per `dataset_id` (`<dataset>_<split>`). Use it for Viash’s
+`--id`, metadata and scores. Include all methods and parameter sets for the stage,
+run controls once and write one results directory per split. Only PBMC-10M combines
+end-to-end and FM methods with shared metrics. LuCA uses end-to-end methods only.
+
+Prepare each [predefined split](FIX.md#datasets) with these workflow inputs.
+
+- `--input_train` — `train.anndata.zarr`
+- `--input_test` — `test.anndata.zarr`
+- `--input_solution` — `solution.anndata.zarr`
+
+In the training file, set `obs["split"]` to `train` or `val` for each cell.
+Fit models only on `train` cells.
+
+In `main.nf`, build each method run ID as `<dataset_id>/<method_group>/<method_id>/<paramset_name>`.
+Use `end_to_end`, `fm` or `controls` for the group and `default` for an unnamed parameter set.
+Append `/<metric_component>` for metric runs and set their `parent_run_id` to the method run ID.
+Use these IDs in `run_ids` and `metric_run_id`. With `--store_steps 'method;metric'`,
+store intermediate outputs under the corresponding run ID directories.
+
+Keep `method_id` fixed. Store hyperparameters and effective seeds in `paramset`.
+Append `_train<seed>` and `_eval<seed>` to `paramset_name` only for non-null seeds.
+Report one row per method and configuration without seed suffixes. Show both PBMC
+groups under the same dataset ID. The scores and seeds below are examples.
+
 ## 1. End-to-end
 
 Confirm methods, splits and small-test settings during intake.
@@ -31,6 +58,27 @@ Reuse it across methods and latent sizes for MMD and energy distance only.
 
 Add **biological metrics** only after all runs and validation checks pass.
 
+#### Results
+
+- Use `luca_split01` through `luca_split03`.
+- Use `d32` when only latent size varies, or `d32_h1024` when also varying hidden size, before adding seed suffixes.
+- Set `evaluation_seed` to `null` when evaluation is deterministic.
+
+Example `score_uns.yaml` record
+
+```yaml
+- dataset_id: luca_split01
+  normalization_id: log_cp10k
+  method_id: ae
+  paramset_name: d32_train42
+  paramset:
+    n_latent: 32
+    training_seed: 42
+    evaluation_seed: null
+  metric_ids: [mmd]
+  metric_values: [0.18]
+```
+
 #### Data and splits
 
 - Use CELLxGENE Census `2025-01-30` (`core_250130.h5ad`).
@@ -45,7 +93,7 @@ Add **biological metrics** only after all runs and validation checks pass.
 
 ### 1.2 PBMC
 
-End-to-end training remains deferred. Both PBMC settings use the same
+Both PBMC settings use the same
 [2024 data](FIX.md#release-and-annotations) and [predefined splits](FIX.md#pbmc-split-checks).
 
 ### 1.3 Tahoe
@@ -83,6 +131,28 @@ and stage 3 adds the remaining 249.
 
 Add **biological metrics** only after all runs and validation checks pass.
 
+#### Results
+
+- Use `pbmc_split01` through `pbmc_split03`.
+- Use `mlp_<layers>x<width>` for the MLP configuration.
+- Apply `evaluation_seed` only to [test sampling](FIX.md#pbmc-evaluation-sampling).
+
+Example `score_uns.yaml` record
+
+```yaml
+- dataset_id: pbmc_split01
+  normalization_id: log_cp10k
+  method_id: scgpt
+  paramset_name: mlp_2x1024_train42_eval1
+  paramset:
+    n_layers: 2
+    n_hidden: 1024
+    training_seed: 42
+    evaluation_seed: 1
+  metric_ids: [mmd]
+  metric_values: [0.23]
+```
+
 #### Data and splits
 
 - Use the [2024 PBMC-10M release and annotations](FIX.md#release-and-annotations).
@@ -101,6 +171,11 @@ Deferred. Wait for user approval and Tahoe-specific instructions.
 
 Keep each dataset release pinned when updating ReconEval. Resolve paths from
 the project root.
+
+During intake, ask the user which normalization to use for each dataset’s
+reconstruction target (`normalization_id`). Recommend the normalization used
+by the original benchmark and explain why. Follow each encoder’s required
+input preprocessing independently.
 
 Read CLAUDE.md and the current skills under .claude/skills/.
 Use op-port-workflow to coordinate the relevant skills.
@@ -139,9 +214,8 @@ at 300 GB and record peak RAM usage for each job.
   its resolved symlink target.
 - Do not search parent or sibling directories or use material from other projects.
 - Use the supplied upstream sources; keep downloaded code here.
-- Store notes and memory locally in notes/. Skip the ~/.claude memory link.
-- If the bootstrap helper requires that external link, create only
-  the project-local files instead.
+- Store notes and memory in `$OP_RUN_DIR/notes/`. Follow the user's memory
+  symlink preference as described in `CLAUDE.md`.
 - When I deny access, skip that action and continue unblocked work.
   Never retry through another route.
 - If an external data/scratch path is essential, identify the exact
